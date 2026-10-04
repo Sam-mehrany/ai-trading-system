@@ -8,7 +8,8 @@ plus TradingView ports, a cost model fed by live spreads, walk-forward + holdout
 deflated Sharpe, and paper sessions that trade validated strategies on live candles with simulated
 money: risk sizing, daily loss limit, kill switch, LLM veto, ledger reconciliation, Telegram alerts.
 Phase 4 tooling has started: every candidate's outcome is tracked, and an LLM shadow selector is
-measured against the code's choices. No real orders are ever sent.
+measured against the code's choices. Two markets: crypto (Binance spot, long only) and forex
+(MetaTrader 5 or OANDA data, margin account, long and short). No real orders are ever sent.
 
 ## Setup
 
@@ -117,6 +118,61 @@ set the chart timezone to UTC, Strategy Tester → List of trades → Export.
 - Replays use neither LLM feature unless `--llm`: the model may have seen those prices during
   training, so only live sessions test it fairly.
 
+### Forex (second market)
+
+```powershell
+.\.venv\Scripts\pip install -e ".[dev,ui,mt5]"            # adds the MetaTrader5 package (Windows)
+.\.venv\Scripts\trading migrate
+.\.venv\Scripts\trading -m forex doctor                    # terminal reachable, broker clock as configured
+.\.venv\Scripts\trading -m forex watchlist                 # pairs, contract sizes, swap rates
+.\.venv\Scripts\trading -m forex backfill
+.\.venv\Scripts\trading -m forex measure-spreads           # real spreads -> cost model (market hours)
+.\.venv\Scripts\trading -m forex validate -t 1d            # longs AND shorts are validated
+.\.venv\Scripts\trading -m forex paper start -t 1d -b 10000
+.\.venv\Scripts\trading paper run                          # one runner drives every market's sessions
+```
+
+- **Markets:** `config/settings.yaml` has `active_market` and one block per market under
+  `markets:`. `trading --market forex <command>` (or `-m forex`) runs any command on another
+  market; data, validation runs and sessions are kept apart by their data source.
+- **Data:** `exchange: mt5` reads candles from a MetaTrader 5 terminal on this PC: install it,
+  open a free demo account (File > Open an Account > MetaQuotes-Demo, or any broker's demo) and keep
+  it running. Brokers stamp bars in their server time; `mt5.server_time` (usually `NY+7`) converts
+  them to UTC, so daily bars close at 17:00 New York, and `doctor` checks the setting against the
+  terminal while the market is open. `exchange: oanda` uses OANDA's v20 REST API instead
+  (`OANDA_API_TOKEN` and `OANDA_ACCOUNT_ID` in `.env`). Only market data is read; no orders are sent.
+- **Shorts:** a strategy's short side is the same strategy run on the inverted pair (selling
+  EUR/USD is buying USD/EUR), so every builtin and translated strategy can short without code
+  changes, with a symmetric protective stop above the price. Validation tests long and short
+  together; a session accepts only verdicts reached the way it trades. A long and a short signal
+  on the same bar cancel out.
+- **Margin account:** the balance moves only by fees and closed-trade P&L; equity is balance plus
+  open P&L. Positions are sized to the stop as usual, up to `max_position_frac` x equity each and
+  `max_leverage` x equity together. P&L in another currency (USD/JPY) is converted at the pair's
+  own price; crosses without the account currency (EUR/GBP) are refused for now. Overnight
+  financing (swap rates from the broker) is booked when a position closes and is part of the
+  backtest too. Correlation limits know the direction: long EUR/USD plus short USD/CHF is one bet
+  on the dollar.
+- **Costs:** usually no commission; the spread is measured with `measure-spreads`. The `costs:`
+  block of the market overrides the backtest defaults (no market-impact term: forex volume is a
+  tick count).
+
+### Survivorship-free crypto validation
+
+```powershell
+.\.venv\Scripts\trading universe build                 # Binance archive: every USDT pair since 2018
+.\.venv\Scripts\trading universe show
+.\.venv\Scripts\trading validate -t 1d --universe pit
+```
+
+Validating on today's top 20 coins tests the coins that survived. `universe build` downloads
+Binance's public archive (data.binance.vision, no key), ranks every USDT pair that ever traded,
+delisted ones included, by the previous month's quote volume, and stores each month's top N
+(`watchlist_size`, minus `exclude`) plus their candles. `--universe pit` then validates on every
+coin that was in the universe at the time, entering only while it was a member (open trades run
+their course). The first build downloads a few GB of monthly files into `data_cache/binance_vision`;
+reruns reuse them. Paper sessions still trade the current watchlist.
+
 ## How a strategy is judged
 
 1. Signals at bar close, fills at the next open; stops/targets intrabar (stop first if both hit).
@@ -134,11 +190,13 @@ Results land in `validation_runs`, `backtests`, `backtest_trades` and `strategy_
 
 ## Configuration
 
-`config/settings.yaml`: exchange (any ccxt id), quote currency, watchlist size or explicit symbols,
-timeframes, history length, LLM model. Secrets live in `.env`.
+`config/settings.yaml`: per market (`markets:`) the data source (any ccxt id, `mt5` or `oanda`),
+quote / account currency, account type, watchlist size or explicit symbols, cost and paper overrides;
+shared timeframes, history length, validation criteria, paper defaults and the LLM model. Secrets live
+in `.env`. An older file with a single `market:` block still works (it becomes the crypto market).
 
-Market data is public and paper sessions fill against candles, so **no exchange API keys are needed**.
-If a real exchange adapter is added later, use testnet / paper keys only.
+Market data is public (or a demo account's) and paper sessions fill against candles, so **no
+exchange API keys are needed**. If a real exchange adapter is added later, use testnet / paper keys only.
 
 Tests: `pytest` runs everything. `tests/test_paper_db.py` needs the Docker database. It creates a
 throwaway database next to `trading` and drops it afterwards, and is skipped when Postgres is down.
@@ -152,9 +210,11 @@ db/migrations/     later schema changes (`trading migrate`)
 src/trading/
   config.py        settings loader
   db.py            Postgres access + migrations
-  data/            ccxt exchange access, backfill + streaming, spread sampling
+  data/            providers (ccxt, MetaTrader 5, OANDA), backfill + streaming, spread sampling,
+                   Binance archive + point-in-time universe
+  fx.py            account-currency conversion for margin accounts
   indicators.py    Pine-Script-exact indicators (ema, rma, rsi, atr, dmi, supertrend ...)
-  strategies/      Strategy interface + builtin reference strategies
+  strategies/      Strategy interface + builtin reference strategies, sides.py (short = inverted pair)
   backtest/        cost model, engine, metrics (incl. deflated Sharpe), walk-forward, storage
   harvest/         TradingView client, Pine static analysis, LLM profile, storage
   translate/       Pine -> Python prompt, sandboxed checks, repair loop, parity vs TradingView
