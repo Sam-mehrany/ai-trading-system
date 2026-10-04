@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Literal
 
 import pandas as pd
@@ -184,11 +185,12 @@ def validate(
     timeframe: str = typer.Option("4h", "--timeframe", "-t"),
     strategy: list[str] = typer.Option(None, "--strategy", "-s", help="Repeatable; default: all"),
     save: bool = typer.Option(True, help="Store run, backtests, trades and verdicts in the DB"),
+    ports: bool = typer.Option(False, "--ports", help="Include all translated ports that passed their checks"),
 ) -> None:
     """Walk-forward + holdout validation of strategies across the watchlist."""
     from trading.backtest.runner import validate as run
 
-    run_id, tl, reports = run(timeframe, strategy or None, save=save)
+    run_id, tl, reports = run(timeframe, strategy or None, save=save, include_ports=ports)
     table = Table("Strategy", "OOS trades", "Win", "Net bps", "Cost bps", "PF", "Cost share", "CAGR",
                   "Sharpe", "Max DD", "Win windows", "DSR", "Holdout PF", "Holdout ret", "Verdict",
                   title=f"Walk-forward OOS {tl.windows[0][0]:%Y-%m-%d} -> {tl.dev_end:%Y-%m-%d}, "
@@ -207,6 +209,175 @@ def validate(
     console.print(table)
     if run_id:
         console.print(f"Saved as validation run {run_id}.")
+
+
+# ---------------------------------------------------------------- harvesting
+
+harvest_app = typer.Typer(no_args_is_help=True, help="Collect strategies from TradingView into the DB.")
+app.add_typer(harvest_app, name="harvest")
+
+
+def _print_harvest(results) -> None:
+    table = Table("ID", "Title", "Access", "Status", "Translatability", "Repaint")
+    for r in results:
+        table.add_row(str(r.strategy_id or "-"), r.title[:60], r.access, r.status, r.translatability, r.repaint_risk)
+    console.print(table)
+
+
+@harvest_app.command("add")
+def harvest_add(urls: list[str], no_llm: bool = typer.Option(False, help="Skip the LLM profile")) -> None:
+    """Add specific TradingView script URLs."""
+    from trading.harvest.service import add_urls
+
+    _print_harvest(list(add_urls(urls, use_llm=not no_llm)))
+
+
+@harvest_app.command("listing")
+def harvest_listing(
+    url: str = typer.Argument("https://www.tradingview.com/scripts/?script_type=strategies"),
+    limit: int = typer.Option(10, help="Max scripts to fetch from the page"),
+    no_llm: bool = typer.Option(False, help="Skip the LLM profile"),
+) -> None:
+    """Add the scripts listed on a TradingView listing page (rate-limited)."""
+    from trading.harvest.service import add_urls
+    from trading.harvest.tradingview import TradingViewClient
+
+    client = TradingViewClient()
+    urls = client.listing(url, limit)
+    console.print(f"{len(urls)} scripts on the page; fetching one every {client.min_interval:.0f}s ...")
+    _print_harvest(list(add_urls(urls, use_llm=not no_llm, client=client)))
+
+
+@harvest_app.command("import")
+def harvest_import(
+    file: Path, title: str = typer.Option(..., "--title"), url: str = typer.Option(None, "--url"),
+    no_llm: bool = typer.Option(False),
+) -> None:
+    """Import Pine code saved from TradingView's 'Source code' tab (manual fallback)."""
+    from trading.harvest.service import import_source
+
+    _print_harvest([import_source(file.read_text(encoding="utf-8"), title, url, use_llm=not no_llm)])
+
+
+@harvest_app.command("reanalyse")
+def harvest_reanalyse() -> None:
+    """Re-run static analysis on stored sources (after analyser or indicator-library changes)."""
+    from psycopg.types.json import Jsonb
+
+    from trading.backtest.store import clean
+    from trading.harvest import pine
+
+    with db.pool().connection() as conn:
+        rows = conn.execute("SELECT id, pine_source FROM strategies WHERE pine_source IS NOT NULL").fetchall()
+        for sid, src in rows:
+            a = pine.analyse(src)
+            conn.execute(
+                "UPDATE strategies SET static_analysis = %s, translatability = %s, repaint_risk = %s WHERE id = %s",
+                (Jsonb(clean(a.to_dict())), a.translatability, a.repaint_risk, sid),
+            )
+    console.print(f"Re-analysed {len(rows)} strategies.")
+    harvest_list()
+
+
+@harvest_app.command("reprofile")
+def harvest_reprofile(strategy_id: list[int] = typer.Argument(None, help="Default: all harvested")) -> None:
+    """Re-run the LLM profile (after the profile schema or model changed)."""
+    from psycopg.types.json import Jsonb
+
+    from trading.backtest.store import clean
+    from trading.harvest import pine
+    from trading.harvest.classify import profile
+    from trading.llm.client import LLMError
+
+    with db.pool().connection() as conn:
+        rows = conn.execute(
+            "SELECT id, title, description, pine_source FROM strategies WHERE source <> 'builtin'"
+            + (" AND id = ANY(%s)" if strategy_id else "") + " ORDER BY id",
+            (strategy_id,) if strategy_id else (),
+        ).fetchall()
+    for sid, title, desc, src in rows:
+        try:
+            prof = profile(title, desc or "", src, pine.analyse(src) if src else None).model_dump()
+        except LLMError as e:
+            console.print(f"{sid}: [red]failed[/] {e}")
+            continue
+        with db.pool().connection() as conn:
+            conn.execute(
+                "UPDATE strategies SET llm_analysis = %s, category = %s, markets = %s, timeframes = %s WHERE id = %s",
+                (Jsonb(clean(prof)), prof["category"], prof["markets"], prof["timeframes"], sid),
+            )
+        flag = "" if prof["crypto_spot_applicable"] else f"  [yellow]not for crypto spot: {prof['applicability_note']}[/]"
+        console.print(f"{sid}: {prof['category']}{flag}")
+
+
+@harvest_app.command("list")
+def harvest_list(limit: int = 50) -> None:
+    """Stored harvested strategies with their analysis and translation status."""
+    with db.pool().connection() as conn:
+        rows = conn.execute(
+            """SELECT s.id, s.title, s.author, s.category, s.translatability, s.repaint_risk,
+                      coalesce(s.llm_analysis->>'crypto_spot_applicable', '?'), s.likes,
+                      (SELECT p.test_status || ' v' || p.version || coalesce(' parity ' || round(p.parity_score * 100) || '%%', '')
+                       FROM strategy_ports p WHERE p.strategy_id = s.id ORDER BY p.version DESC LIMIT 1)
+               FROM strategies s WHERE s.source <> 'builtin' ORDER BY s.id DESC LIMIT %s""",
+            (limit,),
+        ).fetchall()
+    table = Table("ID", "Title", "Author", "Category", "Translatability", "Repaint", "Crypto spot", "Likes", "Port")
+    for r in rows:
+        table.add_row(*[str(x) if x is not None else "-" for x in (r[0], r[1][:50], *r[2:])])
+    console.print(table)
+
+
+@app.command()
+def translate(
+    strategy_id: list[int] = typer.Argument(None, help="Strategy ids; default: all untranslated easy/medium"),
+    model: str = typer.Option(None, help="Override llm.coder_model"),
+    attempts: int = typer.Option(4, help="Max generate/repair rounds"),
+) -> None:
+    """Translate stored Pine strategies into checked Python ports."""
+    from trading.translate.translator import translate as run
+
+    ids = strategy_id
+    if not ids:
+        with db.pool().connection() as conn:
+            ids = [r[0] for r in conn.execute(
+                """SELECT id FROM strategies s WHERE source <> 'builtin' AND pine_source IS NOT NULL
+                   AND translatability IN ('easy', 'medium')
+                   AND NOT EXISTS (SELECT 1 FROM strategy_ports p WHERE p.strategy_id = s.id)
+                   ORDER BY CASE translatability WHEN 'easy' THEN 0 ELSE 1 END, id""").fetchall()]
+    if not ids:
+        console.print("Nothing to translate.")
+        return
+    for sid in ids:
+        res = run(sid, max_attempts=attempts, model=model)
+        status = "[green]passed[/]" if res.passed else "[red]failed[/]"
+        console.print(f"strategy {sid}: {status} after {res.attempts} attempt(s), port {res.port_id}, "
+                      f"stats {res.report.get('stats')}")
+        for e in res.report.get("errors", [])[:5]:
+            console.print(f"   - {e}")
+
+
+@app.command()
+def parity(
+    port_id: int, csv: Path,
+    symbol: str = typer.Option("BTC/USDT", "--symbol", "-s"),
+    timeframe: str = typer.Option("4h", "--timeframe", "-t"),
+    tz: str = typer.Option("UTC", help="Timezone the TradingView export was made in"),
+) -> None:
+    """Compare a port with TradingView's exported 'List of trades' CSV."""
+    from trading.strategies.ports import load_strategy_class
+    from trading.translate.parity import compare, read_tv_trades, save_parity
+
+    with db.pool().connection() as conn:
+        code, key = conn.execute(
+            "SELECT p.python_code, s.key FROM strategy_ports p JOIN strategies s ON s.id = p.strategy_id "
+            "WHERE p.id = %s", (port_id,)).fetchone()
+    cls = load_strategy_class(code, key)
+    candles = db.load_candles(get_settings().market.exchange, symbol, timeframe)
+    rep = compare(cls, dict(cls.defaults), candles, read_tv_trades(csv, tz))
+    save_parity(port_id, rep, symbol, timeframe)
+    console.print(rep)
+    console.print(f"Parity score {rep.score:.0%} (same-bar entries). Plan threshold: 90%.")
 
 
 class _Ping(BaseModel):

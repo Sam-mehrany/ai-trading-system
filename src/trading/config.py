@@ -55,11 +55,19 @@ class ValidationSettings(BaseModel):
     criteria: Criteria = Field(default_factory=Criteria)
 
 
+class HarvestSettings(BaseModel):
+    min_interval_seconds: float = 8
+    cache_dir: str = "data_cache/tradingview"
+    fetch_source: bool = True
+
+
 class LLMSettings(BaseModel):
     base_url: str = "http://localhost:11434"
     model: str = "gemma3:12b"
+    coder_model: str = "qwen2.5-coder:14b"
     temperature: float = 0
     max_tokens: int = 1024
+    num_ctx: int = 12288
     timeout_seconds: int = 180
 
 
@@ -73,6 +81,7 @@ class Settings(BaseModel):
     data: DataSettings = Field(default_factory=DataSettings)
     backtest: BacktestSettings = Field(default_factory=BacktestSettings)
     validation: ValidationSettings = Field(default_factory=ValidationSettings)
+    harvest: HarvestSettings = Field(default_factory=HarvestSettings)
     llm: LLMSettings = Field(default_factory=LLMSettings)
     logging: LoggingSettings = Field(default_factory=LoggingSettings)
 

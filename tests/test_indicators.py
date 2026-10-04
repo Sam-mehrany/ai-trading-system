@@ -57,3 +57,43 @@ def test_supertrend_direction_is_valid(ohlcv):
     assert set(valid.unique()) <= {-1.0, 1.0}
     up = direction == -1
     assert (line[up] <= ohlcv["close"][up] * 1.0001).all()   # uptrend line sits below price
+
+
+def test_wma_weights_recent_bars_most():
+    x = pd.Series([1.0, 2.0, 3.0])
+    assert ta.wma(x, 3).iloc[-1] == pytest.approx((1 * 1 + 2 * 2 + 3 * 3) / 6)
+
+
+def test_barssince_and_valuewhen():
+    cond = pd.Series([False, True, False, False, True, False])
+    src = pd.Series([10.0, 11, 12, 13, 14, 15])
+    assert ta.barssince(cond).tolist()[1:] == [0, 1, 2, 0, 1]
+    assert ta.valuewhen(cond, src, 0).tolist()[1:] == [11, 11, 11, 14, 14]
+    assert ta.valuewhen(cond, src, 1).tolist()[4:] == [11, 11]
+
+
+def test_pivothigh_reported_after_confirmation():
+    x = pd.Series([1.0, 2, 5, 2, 1, 1, 1])
+    ph = ta.pivothigh(x, 2, 2)
+    assert ph.iloc[4] == 5 and ph.drop(index=4).isna().all()
+
+
+@pytest.mark.parametrize("fn", [
+    lambda d: ta.wma(d["close"], 10), lambda d: ta.hma(d["close"], 16), lambda d: ta.cci(d["close"], 20),
+    lambda d: ta.stoch(d["close"], d["high"], d["low"], 14), lambda d: ta.mfi(d["close"], d["volume"], 14),
+    lambda d: ta.obv(d["close"], d["volume"]), lambda d: ta.linreg(d["close"], 20),
+    lambda d: ta.percentrank(d["close"], 20), lambda d: ta.pivothigh(d["high"], 3, 3),
+    lambda d: ta.pivotlow(d["low"], 3, 3), lambda d: ta.sar(d), lambda d: ta.vwma(d["close"], d["volume"], 10),
+])
+def test_new_indicators_are_causal(fn, ohlcv):
+    full = fn(ohlcv)
+    part = fn(ohlcv.iloc[:700])
+    pd.testing.assert_series_equal(part, full.iloc[:700], check_freq=False, check_names=False)
+
+
+def test_vwap_resets_each_utc_day():
+    idx = pd.date_range("2024-01-01 20:00", periods=8, freq="1h", tz="UTC")
+    src = pd.Series([10.0, 20, 30, 40, 100, 200, 300, 400], index=idx)
+    vol = pd.Series(1.0, index=idx)
+    v = ta.vwap(src, vol)
+    assert v.iloc[3] == pytest.approx(25) and v.iloc[4] == pytest.approx(100)   # new day at 00:00

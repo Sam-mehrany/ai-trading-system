@@ -35,6 +35,28 @@ python -m venv .venv
 .\.venv\Scripts\python -m pytest
 ```
 
+### TradingView strategies (Phase 2)
+
+```powershell
+.\.venv\Scripts\trading harvest listing --limit 10        # scripts from the strategies listing page
+.\.venv\Scripts\trading harvest add https://www.tradingview.com/script/XXXX-Name/
+.\.venv\Scripts\trading harvest import my.pine --title "Name" --url <page>   # manual fallback
+.\.venv\Scripts\trading harvest list                      # library + translation status
+.\.venv\Scripts\trading translate                         # all untranslated easy/medium ones (or give ids)
+.\.venv\Scripts\trading parity <port_id> trades.csv -s BTC/USDT -t 4h
+.\.venv\Scripts\trading validate -t 1d --ports            # builtins + every port that passed its checks
+```
+
+Pipeline: **fetch** (only pages you point at, ≥ 8 s apart, cached; source only for open-source
+scripts) → **static analysis** (Pine version, declaration, repaint risk, how hard to port) →
+**LLM profile** (category, entry/exit logic, red flags) → **translate** with the coder model into
+the `Strategy` interface → **checks** in a subprocess (AST allowlist, restricted builtins,
+lookahead test, stop sanity, must trade) with automatic repair rounds → **parity** against
+TradingView's exported trade list → **validate** like any other strategy.
+
+Parity CSV: open the strategy on TradingView on the same symbol/timeframe (e.g. BINANCE:BTCUSDT 4h),
+set the chart timezone to UTC, Strategy Tester → List of trades → Export.
+
 ## How a strategy is judged
 
 1. Signals at bar close, fills at the next open; stops/targets intrabar (stop first if both hit).
@@ -67,6 +89,9 @@ src/trading/
   indicators.py    Pine-Script-exact indicators (ema, rma, rsi, atr, dmi, supertrend ...)
   strategies/      Strategy interface + builtin reference strategies
   backtest/        cost model, engine, metrics (incl. deflated Sharpe), walk-forward, storage
+  harvest/         TradingView client, Pine static analysis, LLM profile, storage
+  translate/       Pine -> Python prompt, sandboxed checks, repair loop, parity vs TradingView
+  strategies/ports.py  safe loading of generated strategy code
   llm/             Ollama client with pydantic-validated JSON
   cli.py           `trading` command
 tests/

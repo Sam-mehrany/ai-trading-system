@@ -38,11 +38,18 @@ validation:
     min_deflated_sharpe: 0.95
     holdout_positive: true     # holdout profit factor > 1
 
+harvest:
+  min_interval_seconds: 8      # politeness: at most one TradingView request per 8 s
+  cache_dir: data_cache/tradingview
+  fetch_source: true           # open-source scripts only; protected/invite-only keep metadata only
+
 llm:
   base_url: http://localhost:11434
-  model: gemma3:12b            # swap for qwen2.5-coder:14b / qwen3:14b once pulled
+  model: gemma3:12b            # general model: classification, summaries
+  coder_model: qwen2.5-coder:14b   # Pine -> Python translation
   temperature: 0
   max_tokens: 1024             # hard cap on reply length
+  num_ctx: 12288               # context window; Ollama's default is too small for long Pine scripts
   timeout_seconds: 180
 
 logging:

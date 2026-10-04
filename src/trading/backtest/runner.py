@@ -37,8 +37,25 @@ def load_symbol_data(timeframe: str, symbols: list[str] | None = None) -> list[S
     return out
 
 
+def resolve_strategies(keys: list[str] | None, include_ports: bool) -> dict[str, tuple[type, int | None]]:
+    """key -> (class, port_id). Builtins get their port id at save time (None here)."""
+    from trading.strategies.ports import load_ports
+
+    pool: dict[str, tuple[type, int | None]] = {k: (cls, None) for k, cls in REGISTRY.items()}
+    if include_ports or any(k not in REGISTRY for k in keys or []):
+        pool.update(load_ports())
+    if keys:
+        missing = [k for k in keys if k not in pool]
+        if missing:
+            raise KeyError(f"Unknown or untested strategies: {missing}")
+        chosen = {k: pool[k] for k in keys}
+    else:
+        chosen = pool if include_ports else {k: pool[k] for k in REGISTRY}
+    return {"buy_hold": pool["buy_hold"], **chosen}   # always report against the benchmark
+
+
 def validate(timeframe: str, strategy_keys: list[str] | None = None,
-             symbols: list[str] | None = None, save: bool = True):
+             symbols: list[str] | None = None, save: bool = True, include_ports: bool = False):
     s = get_settings()
     data = load_symbol_data(timeframe, symbols)
     if not data:
@@ -49,20 +66,23 @@ def validate(timeframe: str, strategy_keys: list[str] | None = None,
     log.info("%s: %d symbols, %s -> %s, holdout from %s", timeframe, len(data),
              start.date(), end.date(), timeline.dev_end.date())
 
-    keys = strategy_keys or list(REGISTRY)
-    if "buy_hold" not in keys:
-        keys = ["buy_hold", *keys]          # always report against the benchmark
+    chosen = resolve_strategies(strategy_keys, include_ports)
     reports = []
-    for key in keys:
+    for key, (cls, _) in chosen.items():
         t0 = time.perf_counter()
-        v = StrategyValidator(REGISTRY[key], data, timeline, s.backtest, s.validation, bars_per_year(timeframe))
-        reports.append(v.run())
+        try:
+            v = StrategyValidator(cls, data, timeline, s.backtest, s.validation, bars_per_year(timeframe))
+            reports.append(v.run())
+        except Exception:
+            # a generated port may still break on some symbol's data; don't lose the whole run
+            log.exception("validation of %s failed", key)
+            continue
         log.info("  %-20s %3d param sets  %.1fs", key, len(v.param_sets), time.perf_counter() - t0)
     judge(reports, s.validation.criteria)
 
     run_id = None
     if save:
-        ports = {r.key: ensure_builtin_port(REGISTRY[r.key]) for r in reports}
+        ports = {r.key: chosen[r.key][1] or ensure_builtin_port(chosen[r.key][0]) for r in reports}
         config = {
             "backtest": s.backtest.model_dump(), "validation": s.validation.model_dump(),
             "timeline": {"start": str(timeline.start), "dev_end": str(timeline.dev_end), "end": str(timeline.end),

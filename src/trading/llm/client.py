@@ -30,6 +30,7 @@ class LLMClient:
         self.base_url = (base_url or cfg.base_url).rstrip("/")
         self.temperature = cfg.temperature
         self.max_tokens = cfg.max_tokens
+        self.num_ctx = cfg.num_ctx
         self._http = httpx.Client(timeout=cfg.timeout_seconds)
 
     def list_models(self) -> list[str]:
@@ -39,7 +40,7 @@ class LLMClient:
 
     def chat(
         self, system: str, user: str, fmt: dict | str | None = None,
-        history: list[dict] | None = None,
+        history: list[dict] | None = None, max_tokens: int | None = None, num_ctx: int | None = None,
     ) -> str:
         messages = [{"role": "system", "content": system}, {"role": "user", "content": user}]
         messages += history or []
@@ -48,7 +49,8 @@ class LLMClient:
             "stream": False,
             "messages": messages,
             # cap output: a model rambling inside a JSON string otherwise runs for minutes
-            "options": {"temperature": self.temperature, "num_predict": self.max_tokens},
+            "options": {"temperature": self.temperature, "num_predict": max_tokens or self.max_tokens,
+                        "num_ctx": num_ctx or self.num_ctx},
         }
         if fmt is not None:
             payload["format"] = fmt
