@@ -436,11 +436,14 @@ def _print_summary(session_id: int) -> None:
     s = report.summary(session_id, sess.budget)
     console.print(f"[bold]Session {sess.id}[/] {sess.name or ''}  {sess.mode} {sess.exchange} {sess.timeframe}  "
                   f"status [bold]{sess.status}[/]  last bar {sess.last_bar_ts}")
-    table = Table("Equity", "Return", "Max DD", "Trades", "Win", "PF", "Avg net bps", "Fees", "Entry slip bps")
-    table.add_row(f"{s['equity']:.2f}", _fmt(s["return"], "pct"), _fmt(s["max_drawdown"], "pct"), str(s["trades"]),
-                  _fmt(s.get("win_rate"), "pct"), _fmt(s.get("profit_factor")), _fmt(s.get("avg_net_bps")),
-                  _fmt(s.get("fees")), _fmt(s.get("avg_entry_slippage_bps")))
+    table = Table("Equity", "Return", "Max DD", "Open", "Open P&L", "Closed", "Win", "PF", "Avg net bps", "Fees",
+                  "Entry slip bps")
+    table.add_row(f"{s['equity']:.2f}", _fmt(s["return"], "pct"), _fmt(s["max_drawdown"], "pct"),
+                  str(s["open_positions"]), _fmt(s["unrealized"]), str(s["trades"]), _fmt(s.get("win_rate"), "pct"),
+                  _fmt(s.get("profit_factor")), _fmt(s.get("avg_net_bps")), _fmt(s.get("fees")),
+                  _fmt(s.get("avg_entry_slippage_bps")))
     console.print(table)
+    console.print("[dim]Win, PF and avg net cover closed trades only; open positions are marked at the last close.[/]")
     console.print("Decisions: " + (", ".join(f"{k} {v}" for k, v in s["decisions"].items()) or "none yet"))
     pos = report.positions(session_id)
     if len(pos):

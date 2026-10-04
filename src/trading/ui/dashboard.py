@@ -146,15 +146,18 @@ def session_view(row: pd.Series) -> None:
     st.caption(f"{row['mode']} · {row['timeframe']} · budget {row['budget']:,.0f} · started "
                f"{row['started_at']:%Y-%m-%d %H:%M} UTC · last bar "
                + (f"{row['last_bar_ts']:%Y-%m-%d %H:%M} UTC" if pd.notna(row["last_bar_ts"]) else "-")
-               + (f" · {row['stop_reason']}" if row["stop_reason"] else ""))
+               + (f" · {row['stop_reason']}" if row["stop_reason"] else "")
+               + (f" · fees paid {s['fees']:,.2f}" if s.get("fees") else ""))
 
+    closed = "Closed trades only; trend strategies keep their winners open, see Open P&L."
     cols = st.columns(6)
     cols[0].metric("Equity", fmt_num(s["equity"]), fmt_pct(s["return"]))
     cols[1].metric("Max drawdown", fmt_pct(s["max_drawdown"]))
-    cols[2].metric("Closed trades", s["trades"])
-    cols[3].metric("Win rate", fmt_pct(s.get("win_rate")))
-    cols[4].metric("Profit factor", fmt_num(s.get("profit_factor")))
-    cols[5].metric("Fees paid", fmt_num(s.get("fees")))
+    cols[2].metric(f"Open P&L ({s['open_positions']} open)", fmt_num(s["unrealized"]),
+                   help="Unrealized profit of open positions at the last close.")
+    cols[3].metric("Closed trades", s["trades"])
+    cols[4].metric("Win rate (closed)", fmt_pct(s.get("win_rate")), help=closed)
+    cols[5].metric("Profit factor (closed)", fmt_num(s.get("profit_factor")), help=closed)
 
     tabs = st.tabs(["Equity", "Open positions", "Trades", "Decisions", "Journal"])
     with tabs[0]:

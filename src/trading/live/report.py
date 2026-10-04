@@ -118,6 +118,10 @@ def summary(session_id: int, budget: float) -> dict:
         out["avg_net_bps"] = float(tr["net_ret"].mean() * 1e4)
         out["realized_pnl"] = float(tr["pnl"].sum())
         out["fees"] = float(tr["fees"].sum())
+    # trend strategies keep their winners open for months: closed-trade stats alone mislead
+    pos = positions(session_id)
+    out["open_positions"] = len(pos)
+    out["unrealized"] = float(pos["unrealized"].sum()) if len(pos) else 0.0
     f = fills(session_id)
     entries = f[(f["side"] == "buy") & f["slippage_bps"].notna()] if len(f) else f
     if len(entries):
