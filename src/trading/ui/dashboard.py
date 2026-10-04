@@ -265,5 +265,6 @@ try:
     else:
         validation_page()
 except Exception as e:  # noqa: BLE001 - show setup problems instead of a stack trace
-    st.error(f"Could not read the database: {e}")
-    st.caption("Is it running (`docker compose up -d`) and migrated (`trading migrate`)?")
+    st.error(f"The dashboard hit an error: {e!r}")
+    st.caption("After a `git pull`, restart `trading dashboard`: it keeps the code it started with. "
+               "Otherwise: is the database running (`docker compose up -d`) and migrated (`trading migrate`)?")
