@@ -171,11 +171,16 @@ def run(session_ids: list[int] | None = None, once: bool = False, poll_seconds: 
     exchange = make_exchange(s.market.exchange) if do_sync else None
     poll = poll_seconds or s.data.poll_seconds
     failing: set[int | None] = set()     # alert once per error streak (None = the cycle itself), not every poll
+    watching: list[int] | None = None
     log.info("Paper runner started (poll %ss). Ctrl+C to stop.", poll)
     while True:
         try:
-            _cycle(session_ids, exchange, once, failing)
+            ids = _cycle(session_ids, exchange, once, failing)
             failing.discard(None)
+            if ids != watching:       # new sessions are picked up on the next poll, no restart needed
+                log.info(f"Running paper sessions {ids}." if ids else
+                         "No active paper sessions yet; waiting for `trading paper start`.")
+                watching = ids
         except Exception as e:
             # e.g. the database is down: keep the loop alive, sessions resume once it is back
             log.exception("runner cycle failed")
@@ -188,7 +193,8 @@ def run(session_ids: list[int] | None = None, once: bool = False, poll_seconds: 
 
 
 def _cycle(session_ids: list[int] | None, exchange: ccxt.Exchange | None, once: bool,
-           failing: set[int | None]) -> None:
+           failing: set[int | None]) -> list[int]:
+    """One poll over the runnable sessions; returns their ids."""
     now = pd.Timestamp.now(tz="UTC")
     ids = store.runnable("paper")
     if session_ids:
@@ -223,6 +229,7 @@ def _cycle(session_ids: list[int] | None, exchange: ccxt.Exchange | None, once: 
                  rep.equity or float("nan"), dict(rep.decisions) or "no signals")
         for msg in alerts.messages(sess, rep):
             alerts.send(msg)
+    return ids
 
 
 def _symbols_by_timeframe(sessions: list[SessionInfo]) -> dict[str, list[str]]:

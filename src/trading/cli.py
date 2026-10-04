@@ -591,14 +591,26 @@ def dashboard(port: int = typer.Option(8501, help="Local port")) -> None:
     import importlib.util
     import subprocess
     import sys
+    import threading
+    import webbrowser
 
     if importlib.util.find_spec("streamlit") is None:
         console.print('Needs Streamlit: .\\.venv\\Scripts\\pip install -e ".[ui]"')
         raise typer.Exit(1)
     path = Path(__file__).parent / "ui" / "dashboard.py"
-    raise typer.Exit(subprocess.call([sys.executable, "-m", "streamlit", "run", str(path),
-                                      "--server.port", str(port), "--browser.gatherUsageStats", "false",
-                                      "--client.toolbarMode", "viewer"]))
+    url = f"http://localhost:{port}"
+    # headless: no first-run e-mail prompt in the terminal; the browser is opened from here instead
+    proc = subprocess.Popen([sys.executable, "-m", "streamlit", "run", str(path), "--server.port", str(port),
+                             "--server.headless", "true", "--browser.gatherUsageStats", "false",
+                             "--client.toolbarMode", "viewer"])
+    console.print(f"Dashboard: [bold]{url}[/]  (Ctrl+C to stop)")
+    threading.Timer(3, webbrowser.open, (url,)).start()
+    try:
+        code = proc.wait()
+    except KeyboardInterrupt:
+        proc.terminate()
+        code = 0
+    raise typer.Exit(code)
 
 
 class _Ping(BaseModel):
