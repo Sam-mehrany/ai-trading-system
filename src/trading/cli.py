@@ -332,7 +332,7 @@ def harvest_list(limit: int = 50) -> None:
 def translate(
     strategy_id: list[int] = typer.Argument(None, help="Strategy ids; default: all untranslated easy/medium"),
     model: str = typer.Option(None, help="Override llm.coder_model"),
-    attempts: int = typer.Option(4, help="Max generate/repair rounds"),
+    attempts: int = typer.Option(6, help="Max generate/repair rounds"),
 ) -> None:
     """Translate stored Pine strategies into checked Python ports."""
     from trading.translate.translator import translate as run

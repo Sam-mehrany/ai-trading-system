@@ -38,6 +38,20 @@ validation:
     min_deflated_sharpe: 0.95
     holdout_positive: true     # holdout profit factor > 1
 
+paper:                         # defaults for `trading paper start`; each session stores its own copy
+  risk_per_trade: 0.01         # lose at most 1 % of equity if the stop is hit
+  max_position_frac: 0.25      # no single position above 25 % of equity
+  max_open_positions: 5
+  max_daily_loss: 0.03         # no new entries after -3 % on the day (UTC)
+  kill_drawdown: 0.15          # close everything and stop the session at -15 % from peak equity
+  max_trades_per_day: 10
+  default_stop_atr: 2.5        # strategies without a stop get one at entry - k x ATR(14)
+  cost_margin: 1.5             # expected gross edge must be >= 1.5 x estimated round-trip cost
+  edge_shrink_trades: 30       # shrink backtest edge toward 0: edge x n / (n + 30)
+  max_correlation: 0.9         # skip a symbol whose 60-bar returns correlate above this with a holding
+  llm_veto: true               # the LLM may veto (never create or enlarge) a trade
+  llm_fail_open: true          # if the LLM errors, let the code-approved trade through (logged)
+
 harvest:
   min_interval_seconds: 8      # politeness: at most one TradingView request per 8 s
   cache_dir: data_cache/tradingview

@@ -58,8 +58,14 @@ def check_ast(code: str) -> list[str]:
             if node.attr.startswith("_"):
                 problems.append(f"private/dunder attribute .{node.attr} not allowed")
             elif node.attr in FORBIDDEN_ATTRS or node.attr.startswith(("read_", "to_")) and node.attr not in (
-                    "to_numpy", "to_list"):
+                    "to_numpy", "to_list", "to_datetime", "to_numeric", "to_timedelta", "to_series", "to_frame"):
                 problems.append(f"attribute .{node.attr} not allowed (I/O or dynamic code)")
+        if isinstance(node, ast.Attribute) and node.attr in ("bfill", "backfill"):
+            problems.append(f"LOOKAHEAD: .{node.attr}() copies future values backwards")
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "shift":
+            arg = node.args[0] if node.args else next((k.value for k in node.keywords if k.arg == "periods"), None)
+            if isinstance(arg, ast.UnaryOp) and isinstance(arg.op, ast.USub):
+                problems.append("LOOKAHEAD: shift() with a negative period reads future bars")
         elif isinstance(node, (ast.Global, ast.Nonlocal)):
             problems.append("global/nonlocal not allowed")
         elif isinstance(node, (ast.AsyncFunctionDef, ast.Await)):

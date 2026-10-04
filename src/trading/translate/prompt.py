@@ -100,7 +100,8 @@ Return only the columns you need; missing ones default to False / NaN.
 - close/open/high/low/volume -> df["close"] etc.; hl2 = (df["high"] + df["low"]) / 2; hlc3; ohlc4
 - x[n] -> x.shift(n). NEVER shift by a negative number.
 - ta.<fn>(...) -> ta.<fn>(...) with the signatures listed below (functions taking df need the frame)
-- nz(x) -> x.fillna(0); na(x) -> x.isna(); math.abs -> np.abs / .abs()
+- nz(x) -> x.fillna(0) (pandas, not ta); na(x) -> x.isna(); math.abs -> np.abs / .abs()
+- forward fill: x.ffill(). NEVER bfill / fillna(method=...): bfill copies future values backwards
 - a ? b : c -> pd.Series(np.where(a, b, c), index=df.index)   (or b.where(a, c))
 - and / or / not -> & / | / ~ with parentheses around each comparison
 - strategy.entry(id, strategy.long) under condition c -> entry = c

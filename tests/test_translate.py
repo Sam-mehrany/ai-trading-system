@@ -97,3 +97,15 @@ def test_errors_quote_line_and_hint(ohlcv):
     rep = run_checks(bad, ohlcv, "tv_x")
     msg = rep["errors"][0]
     assert "`if entry:`" in msg and "hint:" in msg and "np.where" in msg
+
+
+@pytest.mark.parametrize("snippet", ["x = df['close'].bfill()", "x = df['close'].shift(-1)",
+                                     "x = df['close'].shift(periods=-2)"])
+def test_static_lookahead_rejected(snippet):
+    code = EXAMPLE_PY.replace("        p = self.params", f"        {snippet}\n        p = self.params")
+    assert any("LOOKAHEAD" in p for p in check_ast(code))
+
+
+def test_harmless_converters_allowed():
+    code = EXAMPLE_PY.replace("        p = self.params", "        t = pd.to_datetime(df.index)\n        p = self.params")
+    assert check_ast(code) == []

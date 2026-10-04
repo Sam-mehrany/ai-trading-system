@@ -23,6 +23,10 @@ HINTS = {
                         "for bar-by-bar state",
     "unsupported operand": "check that both sides are Series/arrays of numbers (a None or a string slipped in?)",
     "KeyError": "a key is missing from `defaults` or the column name is wrong (columns: open high low close volume)",
+    "attribute 'nz'": "Pine nz(x) is x.fillna(0) in pandas, not a ta function",
+    "attribute 'na'": "Pine na(x) is x.isna() in pandas",
+    "keyword argument 'method'": "fillna(method=...) was removed: use .ffill(). Never use bfill/backfill: "
+                                 "it copies future values backwards (lookahead)",
     "has no attribute": "that function or attribute does not exist; use only the listed ta.* functions",
     "cannot reindex": "duplicate or misaligned index: build every Series with index=df.index",
 }

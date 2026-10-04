@@ -1,0 +1,117 @@
+"""Paper broker: fills orders against real candles with the backtest's rules and costs.
+
+Per bar, in this order (identical to backtest.engine):
+  1. pending orders created at the previous close fill at this bar's open
+     (exits first, so a symbol can be closed and nothing else happens to it);
+  2. stops / targets of open positions trigger intrabar: at the level, or at the
+     open when the bar gaps through it; stop wins if both are touched.
+"""
+
+from __future__ import annotations
+
+import math
+
+import pandas as pd
+
+from trading.backtest.costs import CostModel
+from trading.live.models import ClosedTrade, FillEvent, Order, Position, SessionState
+
+
+class Bar:
+    """One candle plus the previous candle's range and dollar volume (the cost model's inputs)."""
+
+    __slots__ = ("ts", "open", "high", "low", "close", "prev_range_frac", "prev_dollar_volume")
+
+    def __init__(self, ts, o, h, l, c, prev_range_frac, prev_dollar_volume):
+        self.ts, self.open, self.high, self.low, self.close = ts, o, h, l, c
+        self.prev_range_frac, self.prev_dollar_volume = prev_range_frac, prev_dollar_volume
+
+
+def round_down(qty: float, step: float | None) -> float:
+    if not step or step <= 0:
+        return qty
+    return math.floor(qty / step + 1e-9) * step
+
+
+class PaperBroker:
+    def __init__(self, costs: dict[str, CostModel], lot_sizes: dict[str, float | None] | None = None):
+        self.costs = costs
+        self.lot_sizes = lot_sizes or {}
+
+    def _adverse(self, symbol: str, notional: float, bar: Bar) -> float:
+        return self.costs[symbol].adverse(notional, bar.prev_range_frac, bar.prev_dollar_volume)
+
+    def _close(self, st: SessionState, pos: Position, bar: Bar, mid: float, reason: str,
+               order: Order | None = None) -> None:
+        cost = self.costs[pos.symbol]
+        px = mid * (1 - self._adverse(pos.symbol, pos.qty * mid, bar))
+        proceeds = pos.qty * px
+        fee = proceeds * cost.fee
+        st.cash += proceeds - fee
+        invested = pos.qty * pos.entry_price + pos.entry_fee
+        pnl = proceeds - fee - invested
+        st.fills.append(FillEvent(order, pos.symbol, "sell", bar.ts, pos.qty, px, fee, reason,
+                                  (1 - px / mid) * 1e4))
+        st.closed.append(ClosedTrade(
+            pos.symbol, pos.strategy_key, pos.entry_ts, bar.ts, pos.qty, pos.entry_price, px,
+            pos.entry_fee + fee, pnl, pnl / invested if invested else 0.0, reason,
+        ))
+        del st.positions[pos.symbol]
+
+    def process_bar(self, st: SessionState, symbol: str, bar: Bar) -> None:
+        orders = [o for o in st.pending if o.symbol == symbol]
+        for o in sorted(orders, key=lambda o: o.side != "sell"):     # sells first
+            st.pending.remove(o)
+            if o.side == "sell":
+                pos = st.positions.get(symbol)
+                if pos:
+                    self._close(st, pos, bar, bar.open, o.reason, o)
+                    st.set_status(o, "filled")
+                else:
+                    st.set_status(o, "cancelled")
+            else:
+                st.set_status(o, "filled" if self._open(st, o, bar) else "cancelled")
+
+        pos = st.positions.get(symbol)
+        if pos is None:
+            return
+        hit = None
+        if pos.stop is not None and bar.low <= pos.stop:
+            hit = ("stop", min(bar.open, pos.stop))
+        elif pos.target is not None and bar.high >= pos.target:
+            hit = ("target", max(bar.open, pos.target))
+        if hit:
+            # recorded as a filled exchange-side order, like a resting stop / limit would be
+            o = Order(symbol, "sell", pos.qty, hit[0], pos.strategy_key, bar.ts, status="filled")
+            st.touched.append(o)
+            self._close(st, pos, bar, hit[1], hit[0], o)
+
+    def _open(self, st: SessionState, o: Order, bar: Bar) -> bool:
+        if symbol_busy := st.positions.get(o.symbol):
+            st.note("order", f"entry skipped: already holding via {symbol_busy.strategy_key}", o.symbol)
+            return False
+        cost = self.costs[o.symbol]
+        px = bar.open * (1 + self._adverse(o.symbol, o.qty * bar.open, bar))
+        qty = o.qty
+        # the open can differ from the close the order was sized on: never spend more than the cash
+        max_qty = st.cash / (px * (1 + cost.fee))
+        if qty > max_qty:
+            qty = round_down(max_qty, self.lot_sizes.get(o.symbol))
+        if qty <= 0:
+            st.note("order", "entry skipped: no cash at fill", o.symbol)
+            return False
+        fee = qty * px * cost.fee
+        st.cash -= qty * px + fee
+        st.fills.append(FillEvent(o, o.symbol, "buy", bar.ts, qty, px, fee, o.reason,
+                                  (px / o.signal_price - 1) * 1e4 if o.signal_price else None))
+        st.positions[o.symbol] = Position(o.symbol, o.strategy_key, qty, px, bar.ts, o.stop, o.target, fee,
+                                          o.signal_id, order=o)
+        return True
+
+
+def bar_at(df: pd.DataFrame, i: int) -> Bar:
+    prev = max(i - 1, 0)
+    r = df.iloc[i]
+    p = df.iloc[prev]
+    return Bar(df.index[i], float(r.open), float(r.high), float(r.low), float(r.close),
+               float((p.high - p.low) / p.close), float(p.close * p.volume))

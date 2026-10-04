@@ -55,6 +55,21 @@ class ValidationSettings(BaseModel):
     criteria: Criteria = Field(default_factory=Criteria)
 
 
+class PaperSettings(BaseModel):
+    risk_per_trade: float = 0.01
+    max_position_frac: float = 0.25
+    max_open_positions: int = 5
+    max_daily_loss: float = 0.03
+    kill_drawdown: float = 0.15
+    max_trades_per_day: int = 10
+    default_stop_atr: float = 2.5
+    cost_margin: float = 1.5
+    edge_shrink_trades: int = 30
+    max_correlation: float = 0.9
+    llm_veto: bool = True
+    llm_fail_open: bool = True
+
+
 class HarvestSettings(BaseModel):
     min_interval_seconds: float = 8
     cache_dir: str = "data_cache/tradingview"
@@ -82,6 +97,7 @@ class Settings(BaseModel):
     backtest: BacktestSettings = Field(default_factory=BacktestSettings)
     validation: ValidationSettings = Field(default_factory=ValidationSettings)
     harvest: HarvestSettings = Field(default_factory=HarvestSettings)
+    paper: PaperSettings = Field(default_factory=PaperSettings)
     llm: LLMSettings = Field(default_factory=LLMSettings)
     logging: LoggingSettings = Field(default_factory=LoggingSettings)
 
