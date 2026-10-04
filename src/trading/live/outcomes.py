@@ -105,8 +105,10 @@ def stats(net: pd.Series) -> dict:
     if not len(net):
         return {"trades": 0}
     wins, losses = net[net > 0].sum(), -net[net < 0].sum()
-    return {"trades": len(net), "avg_net_bps": float(net.mean() * 1e4), "win_rate": float((net > 0).mean()),
-            "profit_factor": float(wins / losses) if losses > 0 else float("inf")}
+    # 95 % range of the average: two groups whose ranges overlap a lot may not really differ
+    ci = 1.96 * net.std(ddof=1) / len(net) ** 0.5 * 1e4 if len(net) > 1 else float("nan")
+    return {"trades": len(net), "avg_net_bps": float(net.mean() * 1e4), "ci95_bps": float(ci),
+            "win_rate": float((net > 0).mean()), "profit_factor": float(wins / losses) if losses > 0 else float("inf")}
 
 
 def by_decision(df: pd.DataFrame) -> pd.DataFrame:

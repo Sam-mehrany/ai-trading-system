@@ -603,21 +603,24 @@ def paper_outcomes(session_id: int) -> None:
     if not len(df):
         console.print("No evaluated signals yet: candidates need at least one later candle.")
         return
-    t = Table("Decision", "Trades", "Still open", "Avg net bps", "Win", "PF", title="What each kind of decision led to")
+    t = Table("Decision", "Trades", "Still open", "Avg net bps", "± 95%", "Win", "PF",
+              title="What each kind of decision led to")
     for r in outcomes.by_decision(df).itertuples():
-        t.add_row(r.decision, str(r.trades), str(r.open), _fmt(r.avg_net_bps), _fmt(r.win_rate, "pct"),
-                  _fmt(r.profit_factor))
+        t.add_row(r.decision, str(r.trades), str(r.open), _fmt(r.avg_net_bps), _fmt(r.ci95_bps, "int"),
+                  _fmt(r.win_rate, "pct"), _fmt(r.profit_factor))
     console.print(t)
     console.print("[dim]Every signal replayed as one trade under the session's rules: rejected and vetoed rows show "
-                  "what those trades would have made. Open trades are marked at the last close.[/]")
+                  "what those trades would have made. Open trades are marked at the last close. "
+                  "± 95%: the average is likely within this range; overlapping ranges mean no clear difference.[/]")
     sh = outcomes.shadow_comparison(df)
     if not len(sh):
         console.print("No LLM shadow picks recorded yet (needs llm_shadow on, Ollama running, a live session).")
         return
-    t = Table("Group", "Trades", "Avg net bps", "Win", "PF", title="LLM shadow selector vs the code")
+    t = Table("Group", "Trades", "Avg net bps", "± 95%", "Win", "PF", title="LLM shadow selector vs the code")
     for r in sh.itertuples():
         t.add_row(r.group, str(r.trades), _fmt(getattr(r, "avg_net_bps", None)),
-                  _fmt(getattr(r, "win_rate", None), "pct"), _fmt(getattr(r, "profit_factor", None)))
+                  _fmt(getattr(r, "ci95_bps", None), "int"), _fmt(getattr(r, "win_rate", None), "pct"),
+                  _fmt(getattr(r, "profit_factor", None)))
     console.print(t)
     picks = int(sh.loc[sh["group"] == "LLM picked", "trades"].iloc[0])
     console.print(f"[yellow]{picks} LLM picks so far: too few to judge (aim for 100+).[/]" if picks < 100 else

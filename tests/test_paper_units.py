@@ -182,6 +182,7 @@ def test_outcome_stats_and_shadow_comparison():
     by = outcomes.by_decision(df).set_index("decision")
     assert by.loc["taken", "trades"] == 2 and by.loc["taken", "open"] == 1
     assert by.loc["taken", "avg_net_bps"] == pytest.approx(250) and by.loc["taken", "profit_factor"] == 2
+    assert by.loc["taken", "ci95_bps"] == pytest.approx(1.96 * 0.106066 / 2 ** 0.5 * 1e4, rel=1e-4)
     cmp = outcomes.shadow_comparison(df).set_index("group")
     assert cmp.loc["all candidates shown", "trades"] == 3          # the errored bar and unshown rows are left out
     assert cmp.loc["LLM picked", "avg_net_bps"] == pytest.approx(600)

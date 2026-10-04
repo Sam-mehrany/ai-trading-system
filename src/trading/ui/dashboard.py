@@ -135,6 +135,8 @@ LABELS = {
                                                  help="This signal replayed as one trade under the session's rules"),
     "llm_pick": st.column_config.CheckboxColumn("LLM pick", help="Picked by the LLM shadow selector (never traded)"),
     "win_rate": st.column_config.NumberColumn("Win rate", format="percent"),
+    "ci95_bps": st.column_config.NumberColumn("± 95%", format="%.0f",
+                                              help="The average is likely within this range of the value shown"),
     "group": "Group",
     "open": "Still open",
 }
