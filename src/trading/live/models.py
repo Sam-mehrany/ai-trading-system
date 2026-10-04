@@ -102,8 +102,16 @@ class SessionState:
     fills: list[FillEvent] = field(default_factory=list)
     closed: list[ClosedTrade] = field(default_factory=list)
     decisions: list[Decision] = field(default_factory=list)
-    journal: list[tuple[str, str | None, str, dict | None]] = field(default_factory=list)
+    journal: list[tuple[str, str | None, str, dict | None, pd.Timestamp | None]] = field(default_factory=list)
     equity_marks: list[tuple[pd.Timestamp, float, float, float, int]] = field(default_factory=list)
+    clock: pd.Timestamp | None = None                     # bar being processed, stamps journal entries
+
+    def reset_step(self) -> None:
+        """Forget what a save has persisted. The last equity mark stays: the day roll reads it."""
+        self.touched, self.fills, self.closed, self.decisions, self.journal = [], [], [], [], []
+        self.equity_marks = self.equity_marks[-1:]
+        for p in self.positions.values():
+            p.order = None
 
     def add_order(self, o: Order) -> None:
         self.pending.append(o)
@@ -115,7 +123,7 @@ class SessionState:
             self.touched.append(o)
 
     def note(self, kind: str, message: str, symbol: str | None = None, data: dict | None = None) -> None:
-        self.journal.append((kind, symbol, message, data))
+        self.journal.append((kind, symbol, message, data, self.clock))
 
     def equity(self, prices: dict[str, float]) -> float:
         return self.cash + sum(p.qty * prices.get(s, p.entry_price) for s, p in self.positions.items())

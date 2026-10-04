@@ -51,6 +51,7 @@ paper:                         # defaults for `trading paper start`; each sessio
   max_correlation: 0.9         # skip a symbol whose 60-bar returns correlate above this with a holding
   llm_veto: true               # the LLM may veto (never create or enlarge) a trade
   llm_fail_open: true          # if the LLM errors, let the code-approved trade through (logged)
+  lookback_bars: 2000          # candles loaded per run so indicators (EMA 200, 365-bar regime) are warmed up
 
 harvest:
   min_interval_seconds: 8      # politeness: at most one TradingView request per 8 s

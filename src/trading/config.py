@@ -68,6 +68,7 @@ class PaperSettings(BaseModel):
     max_correlation: float = 0.9
     llm_veto: bool = True
     llm_fail_open: bool = True
+    lookback_bars: int = 2000          # history loaded per run: indicator warm-up for the live signals
 
 
 class HarvestSettings(BaseModel):

@@ -1,0 +1,105 @@
+"""Read-side queries over sessions, shared by `trading paper status` and the dashboard."""
+
+from __future__ import annotations
+
+from decimal import Decimal
+
+import numpy as np
+import pandas as pd
+
+from trading import db
+
+
+def frame(sql: str, params: tuple = ()) -> pd.DataFrame:
+    with db.pool().connection() as conn, conn.cursor() as cur:
+        cur.execute(sql, params)
+        cols = [c.name for c in cur.description]
+        df = pd.DataFrame(cur.fetchall(), columns=cols)
+    for c in df.columns:
+        if len(df) and df[c].map(lambda v: isinstance(v, Decimal)).any():
+            df[c] = pd.to_numeric(df[c].map(lambda v: float(v) if v is not None else np.nan))
+    return df
+
+
+def sessions() -> pd.DataFrame:
+    df = frame(
+        """SELECT s.id, s.name, s.mode, s.timeframe, s.status, s.budget, e.equity, s.started_at, s.last_bar_ts,
+                  (SELECT count(*) FROM session_trades t WHERE t.session_id = s.id) AS trades,
+                  (SELECT count(*) FROM positions p WHERE p.session_id = s.id) AS open_positions,
+                  s.stop_reason
+           FROM sessions s
+           LEFT JOIN LATERAL (SELECT equity FROM session_equity q WHERE q.session_id = s.id
+                              ORDER BY ts DESC LIMIT 1) e ON TRUE
+           ORDER BY s.id DESC""")
+    if len(df):
+        df[["name", "stop_reason"]] = df[["name", "stop_reason"]].fillna("")   # pandas 3 reads None as NaN
+        df["equity"] = df["equity"].fillna(df["budget"])
+        df.insert(df.columns.get_loc("equity") + 1, "ret", df["equity"] / df["budget"] - 1)
+    return df
+
+
+def equity(session_id: int) -> pd.DataFrame:
+    df = frame("SELECT ts, equity, cash, exposure, open_positions FROM session_equity "
+               "WHERE session_id = %s ORDER BY ts", (session_id,))
+    if len(df):
+        df = df.set_index("ts")
+        df["drawdown"] = df["equity"] / df["equity"].cummax() - 1
+    return df
+
+
+def trades(session_id: int) -> pd.DataFrame:
+    return frame("""SELECT symbol, strategy_key, entry_ts, exit_ts, qty, entry_price, exit_price, fees, pnl, net_ret,
+                           exit_reason
+                    FROM session_trades WHERE session_id = %s ORDER BY exit_ts, id""", (session_id,))
+
+
+def positions(session_id: int) -> pd.DataFrame:
+    df = frame("""SELECT p.symbol, p.strategy_key, p.qty, p.avg_price, p.stop, p.target, p.opened_at,
+                         (SELECT c.close FROM candles c WHERE c.exchange = s.exchange AND c.symbol = p.symbol
+                              AND c.timeframe = s.timeframe ORDER BY c.ts DESC LIMIT 1) AS last_price
+                  FROM positions p JOIN sessions s ON s.id = p.session_id
+                  WHERE p.session_id = %s ORDER BY p.opened_at""", (session_id,))
+    if len(df):
+        df["value"] = df["qty"] * df["last_price"]
+        df["unrealized"] = df["qty"] * (df["last_price"] - df["avg_price"])
+    return df
+
+
+def decisions(session_id: int, limit: int = 1000) -> pd.DataFrame:
+    return frame("""SELECT bar_ts, symbol, strategy_key, decision, decision_reason, regime, entry, stop, target, qty,
+                           expected_edge_bps, est_cost_bps, net_edge_bps, llm_verdict
+                    FROM signals WHERE session_id = %s ORDER BY id DESC LIMIT %s""", (session_id, limit))
+
+
+def journal(session_id: int, limit: int = 300) -> pd.DataFrame:
+    return frame("SELECT ts, bar_ts, kind, symbol, message FROM journal WHERE session_id = %s "
+                 "ORDER BY id DESC LIMIT %s", (session_id, limit))
+
+
+def fills(session_id: int) -> pd.DataFrame:
+    return frame("""SELECT f.ts, o.symbol, o.side, o.reason, f.qty, f.price, f.fee, f.slippage_bps
+                    FROM fills f JOIN orders o ON o.id = f.order_id
+                    WHERE o.session_id = %s ORDER BY f.ts, f.id""", (session_id,))
+
+
+def summary(session_id: int, budget: float) -> dict:
+    eq, tr = equity(session_id), trades(session_id)
+    out: dict = {"equity": float(eq["equity"].iloc[-1]) if len(eq) else budget}
+    out["return"] = out["equity"] / budget - 1
+    out["max_drawdown"] = float(-eq["drawdown"].min()) if len(eq) else 0.0
+    out["trades"] = len(tr)
+    if len(tr):
+        wins, losses = tr.loc[tr["pnl"] > 0, "pnl"].sum(), -tr.loc[tr["pnl"] < 0, "pnl"].sum()
+        out["win_rate"] = float((tr["pnl"] > 0).mean())
+        out["profit_factor"] = float(wins / losses) if losses > 0 else float("inf")
+        out["avg_net_bps"] = float(tr["net_ret"].mean() * 1e4)
+        out["realized_pnl"] = float(tr["pnl"].sum())
+        out["fees"] = float(tr["fees"].sum())
+    f = fills(session_id)
+    entries = f[(f["side"] == "buy") & f["slippage_bps"].notna()] if len(f) else f
+    if len(entries):
+        out["avg_entry_slippage_bps"] = float(entries["slippage_bps"].mean())
+    d = frame("SELECT decision, count(*) AS n FROM signals WHERE session_id = %s GROUP BY decision ORDER BY n DESC",
+              (session_id,))
+    out["decisions"] = dict(zip(d["decision"], d["n"])) if len(d) else {}
+    return out

@@ -35,6 +35,9 @@ def doctor() -> None:
 
     try:
         checks.append(("Database", True, db.ping()))
+        pending = db.pending_migrations()
+        checks.append(("Schema", not pending,
+                       f"pending migrations {pending}: run `trading migrate`" if pending else "up to date"))
     except Exception as e:
         checks.append(("Database", False, str(e).splitlines()[0]))
 
@@ -378,6 +381,208 @@ def parity(
     save_parity(port_id, rep, symbol, timeframe)
     console.print(rep)
     console.print(f"Parity score {rep.score:.0%} (same-bar entries). Plan threshold: 90%.")
+
+
+# ---------------------------------------------------------------- paper trading
+
+paper_app = typer.Typer(no_args_is_help=True, help="Paper trading: real candles, simulated money.")
+app.add_typer(paper_app, name="paper")
+
+
+def _settings_overrides(items: list[str] | None) -> dict:
+    import json
+
+    out = {}
+    for item in items or []:
+        k, _, v = item.partition("=")
+        try:
+            out[k.strip()] = json.loads(v)
+        except json.JSONDecodeError:
+            out[k.strip()] = v
+    return out
+
+
+def _fail(e: Exception) -> typer.Exit:
+    console.print(f"[red]{e}[/]")
+    return typer.Exit(1)
+
+
+def _utc(value: str) -> pd.Timestamp:
+    ts = pd.Timestamp(value)
+    return ts.tz_localize("UTC") if ts.tzinfo is None else ts.tz_convert("UTC")
+
+
+def _print_specs(specs, notes) -> None:
+    for n in notes:
+        console.print(f"[yellow]{n}[/]")
+    table = Table("Strategy", "Parameters", "Validation run", "Passed", "OOS trades", "Avg gross bps")
+    for sp in specs:
+        table.add_row(sp.key, str(sp.params), str(sp.run_id), "[green]yes[/]" if sp.passed else "[red]no[/]",
+                      str(sp.n_trades), _fmt(sp.avg_gross_bps))
+    console.print(table)
+
+
+def _print_summary(session_id: int) -> None:
+    from trading.live import report, store
+
+    sess = store.info(session_id)
+    s = report.summary(session_id, sess.budget)
+    console.print(f"[bold]Session {sess.id}[/] {sess.name or ''}  {sess.mode} {sess.exchange} {sess.timeframe}  "
+                  f"status [bold]{sess.status}[/]  last bar {sess.last_bar_ts}")
+    table = Table("Equity", "Return", "Max DD", "Trades", "Win", "PF", "Avg net bps", "Fees", "Entry slip bps")
+    table.add_row(f"{s['equity']:.2f}", _fmt(s["return"], "pct"), _fmt(s["max_drawdown"], "pct"), str(s["trades"]),
+                  _fmt(s.get("win_rate"), "pct"), _fmt(s.get("profit_factor")), _fmt(s.get("avg_net_bps")),
+                  _fmt(s.get("fees")), _fmt(s.get("avg_entry_slippage_bps")))
+    console.print(table)
+    console.print("Decisions: " + (", ".join(f"{k} {v}" for k, v in s["decisions"].items()) or "none yet"))
+    pos = report.positions(session_id)
+    if len(pos):
+        t = Table("Symbol", "Strategy", "Qty", "Entry", "Last", "Stop", "Target", "Unrealized", title="Open positions")
+        for r in pos.itertuples():
+            t.add_row(r.symbol, r.strategy_key, f"{r.qty:.6g}", f"{r.avg_price:.6g}", _fmt(r.last_price),
+                      _fmt(r.stop), _fmt(r.target), _fmt(r.unrealized))
+        console.print(t)
+
+
+@paper_app.command("start")
+def paper_start(
+    timeframe: str = typer.Option("4h", "--timeframe", "-t"),
+    budget: float = typer.Option(10_000, "--budget", "-b", help="Starting cash in the quote currency"),
+    strategy: list[str] = typer.Option(None, "--strategy", "-s", help="Repeatable; default: all that passed"),
+    allow_unvalidated: bool = typer.Option(False, help="Let named strategies trade although they failed validation"),
+    symbol: list[str] = typer.Option(None, "--symbol", help="Repeatable; default: the active watchlist"),
+    name: str = typer.Option(None, "--name"),
+    setting: list[str] = typer.Option(None, "--set", help="Override a paper setting, e.g. --set risk_per_trade=0.005"),
+) -> None:
+    """Create a paper session. It trades from the next candle close on; `trading paper run` drives it."""
+    from trading.live.runner import start_session
+    from trading.live.store import info
+
+    try:
+        sid, specs, notes = start_session(timeframe, budget, strategy or None, allow_unvalidated, symbol or None,
+                                          name, _settings_overrides(setting))
+    except ValueError as e:
+        raise _fail(e) from None
+    _print_specs(specs, notes)
+    sess = info(sid)
+    console.print(f"Session [bold]{sid}[/] created: {len(sess.symbols)} symbols, budget {budget:.2f}, "
+                  f"trading bars that close after {sess.last_bar_ts}.")
+    console.print("Start the loop with: [bold]trading paper run[/]")
+
+
+@paper_app.command("run")
+def paper_run(
+    session_id: list[int] = typer.Argument(None, help="Default: every active paper session"),
+    once: bool = typer.Option(False, "--once", help="One pass, then exit (for a scheduler)"),
+    no_sync: bool = typer.Option(False, "--no-sync", help="Use stored candles only (`trading stream` runs elsewhere)"),
+) -> None:
+    """Live loop: at each candle close, fetch candles, process the bar for every session, save, alert."""
+    from trading.live import alerts
+    from trading.live.runner import run
+
+    if not alerts.enabled():
+        console.print("[dim]Telegram alerts off (TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID not set); events are logged.[/]")
+    try:
+        run(session_id or None, once=once, do_sync=not no_sync)
+    except KeyboardInterrupt:
+        console.print("Stopped. Sessions keep their state; `trading paper run` resumes them.")
+
+
+@paper_app.command("replay")
+def paper_replay(
+    timeframe: str = typer.Option("4h", "--timeframe", "-t"),
+    start: str = typer.Option(..., "--from", help="UTC date or time, e.g. 2025-06-01"),
+    end: str = typer.Option(None, "--to", help="Exclusive; default: end of stored data"),
+    budget: float = typer.Option(10_000, "--budget", "-b"),
+    strategy: list[str] = typer.Option(None, "--strategy", "-s"),
+    allow_unvalidated: bool = typer.Option(False),
+    symbol: list[str] = typer.Option(None, "--symbol"),
+    name: str = typer.Option(None, "--name"),
+    setting: list[str] = typer.Option(None, "--set"),
+    llm: bool = typer.Option(False, "--llm", help="Ask the LLM reviewer about every trade (slow)"),
+) -> None:
+    """Run a paper session over stored history, through the same code as live trading."""
+    from trading.live.runner import replay
+
+    try:
+        sid, rep, notes = replay(timeframe, _utc(start), _utc(end) if end else None, budget, strategy or None,
+                                 allow_unvalidated, symbol or None, name, _settings_overrides(setting), use_llm=llm)
+    except ValueError as e:
+        raise _fail(e) from None
+    for n in notes:
+        console.print(f"[yellow]{n}[/]")
+    console.print(f"Replayed {rep.bars} bars.")
+    _print_summary(sid)
+    for p in rep.problems:
+        console.print(f"[red]reconciliation: {p}[/]")
+    console.print("[yellow]The strategies were validated on this same history, so this checks the machinery, "
+                  "not the edge. `trading paper delete " + str(sid) + "` removes it.[/]")
+
+
+@paper_app.command("status")
+def paper_status(session_id: int = typer.Argument(None, help="Details of one session; default: list all")) -> None:
+    """Sessions with equity and trades, or one session in detail."""
+    from trading.live import report
+
+    if session_id is not None:
+        _print_summary(session_id)
+        return
+    df = report.sessions()
+    table = Table("ID", "Name", "Mode", "TF", "Status", "Budget", "Equity", "Return", "Trades", "Open", "Last bar")
+    for r in df.itertuples():
+        status = {"active": "[green]active[/]", "killed": "[red]killed[/]"}.get(r.status, r.status)
+        table.add_row(str(r.id), r.name or "", r.mode, r.timeframe, status, f"{r.budget:.0f}", f"{r.equity:.2f}",
+                      _fmt(r.ret, "pct"), str(r.trades), str(r.open_positions),
+                      f"{r.last_bar_ts:%Y-%m-%d %H:%M}" if pd.notna(r.last_bar_ts) else "-")
+    console.print(table)
+
+
+@paper_app.command("stop")
+def paper_stop(session_id: int, reason: str = typer.Option("stopped by user", "--reason")) -> None:
+    """Stop a session: pending orders are cancelled, open positions are kept as they are."""
+    from trading.live.store import stop
+
+    n = stop(session_id, reason)
+    console.print(f"Session {session_id} stopped; {n} pending order(s) cancelled.")
+
+
+@paper_app.command("delete")
+def paper_delete(session_id: int, yes: bool = typer.Option(False, "--yes", "-y")) -> None:
+    """Delete a session and everything it recorded (meant for replays)."""
+    from trading.live.store import delete, info
+
+    sess = info(session_id)
+    if not yes and not typer.confirm(f"Delete {sess.mode} session {session_id} and all its records?"):
+        raise typer.Exit(1)
+    delete(session_id)
+    console.print(f"Deleted session {session_id}.")
+
+
+@paper_app.command("reconcile")
+def paper_reconcile(session_id: int) -> None:
+    """Check a session's cash and positions against its fill ledger."""
+    from trading.live.reconcile import check
+
+    problems = check(session_id)
+    for p in problems:
+        console.print(f"[red]{p}[/]")
+    console.print("[green]Ledger and state agree.[/]" if not problems else f"{len(problems)} problem(s).")
+    if problems:
+        raise typer.Exit(1)
+
+
+@paper_app.command("alert-test")
+def paper_alert_test() -> None:
+    """Send a test message to the configured Telegram chat."""
+    from trading.live import alerts
+
+    if not alerts.enabled():
+        console.print("Set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID in .env first.")
+        raise typer.Exit(1)
+    ok = alerts.send("Test message from the AI trading system.")
+    console.print("[green]Sent.[/]" if ok else "[red]Failed; see the log.[/]")
+    if not ok:
+        raise typer.Exit(1)
 
 
 class _Ping(BaseModel):

@@ -3,9 +3,11 @@
 Budget + timeframe → validated strategies → cost-aware opportunities → paper trades.
 Full design and roadmap: [PLAN.md](PLAN.md).
 
-**Status: Phase 1 (strategy library + validation engine).** 3 years of market data in TimescaleDB,
-10 reference strategies, a cost model fed by live spreads, and walk-forward + holdout validation
-with deflated Sharpe. Local LLM wired up with schema-validated JSON. No live/paper trading yet.
+**Status: Phase 3 (paper trading).** 3 years of market data in TimescaleDB, 10 reference strategies
+plus TradingView ports, a cost model fed by live spreads, walk-forward + holdout validation with
+deflated Sharpe, and paper sessions that trade validated strategies on live candles with simulated
+money: risk sizing, daily loss limit, kill switch, LLM veto, ledger reconciliation, Telegram alerts.
+No real orders are ever sent.
 
 ## Setup
 
@@ -57,6 +59,40 @@ TradingView's exported trade list → **validate** like any other strategy.
 Parity CSV: open the strategy on TradingView on the same symbol/timeframe (e.g. BINANCE:BTCUSDT 4h),
 set the chart timezone to UTC, Strategy Tester → List of trades → Export.
 
+### Paper trading (Phase 3)
+
+```powershell
+.\.venv\Scripts\trading migrate                     # once, after pulling (adds the session tables)
+.\.venv\Scripts\trading validate -t 4h              # sessions trade only strategies that passed
+.\.venv\Scripts\trading paper start -t 4h -b 10000  # snapshot of the passing strategies + settings
+.\.venv\Scripts\trading paper run                   # the live loop; leave it running (Ctrl+C, rerun to resume)
+.\.venv\Scripts\trading paper status [id]           # equity, trades, open positions, decisions
+.\.venv\Scripts\trading paper reconcile <id>        # cash + positions vs the fill ledger
+.\.venv\Scripts\trading paper stop <id>
+.\.venv\Scripts\trading paper replay -t 4h --from 2025-06-01   # same code over stored history
+```
+
+- **What a session trades:** the latest validation verdict per strategy for its timeframe. Only
+  strategies that passed are used, with their validated parameters, and their out-of-sample edge
+  (walk-forward + holdout trades) is what the ranker weighs against costs. A builtin whose source
+  changed since validation counts as unvalidated. `-s key --allow-unvalidated` overrides this for
+  experiments. Settings come from `paper:` in `settings.yaml`; `--set risk_per_trade=0.005`
+  overrides one for a session. Each session stores its own copy of both.
+- **Each candle close:** the runner fetches the new candles, then for every session fills pending
+  orders at the bar's open, checks stops and targets, marks equity, applies the kill switch, then
+  ranks new signals by edge after costs, checks the position/day/correlation limits, asks the LLM
+  (veto only) and sizes orders to the stop. Orders fill at the next open, exactly like the backtest.
+- **Crash-safe:** each step is one database transaction that ends by moving the session's last bar.
+  Kill the runner at any point and the rerun redoes the step from the same bar. Tests prove a
+  session resumed many times ends bit-identical to one uninterrupted run.
+- **Reconciliation** after every step rebuilds cash and positions from the fills; any mismatch is
+  journaled and alerted. Phase 3 is done when sessions run for 2 weeks without one.
+- **Alerts:** set `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` in `.env` (see `src/trading/live/alerts.py`),
+  check with `trading paper alert-test`. Fills, exits, kill switch, errors and ledger gaps are sent.
+- **Replay** creates a session over past candles (no LLM unless `--llm`). Its strategies were
+  validated on that same history, so it tests the machinery, not the edge. `trading paper delete <id>`
+  removes it.
+
 ## How a strategy is judged
 
 1. Signals at bar close, fills at the next open; stops/targets intrabar (stop first if both hit).
@@ -74,7 +110,11 @@ Results land in `validation_runs`, `backtests`, `backtest_trades` and `strategy_
 `config/settings.yaml`: exchange (any ccxt id), quote currency, watchlist size or explicit symbols,
 timeframes, history length, LLM model. Secrets live in `.env`.
 
-Market data is public, so **no API keys are needed until Phase 3**. Then use testnet / paper keys only.
+Market data is public and paper sessions fill against candles, so **no exchange API keys are needed**.
+If a real exchange adapter is added later, use testnet / paper keys only.
+
+Tests: `pytest` runs everything. `tests/test_paper_db.py` needs the Docker database. It creates a
+throwaway database next to `trading` and drops it afterwards, and is skipped when Postgres is down.
 
 ## Layout
 
@@ -92,6 +132,8 @@ src/trading/
   harvest/         TradingView client, Pine static analysis, LLM profile, storage
   translate/       Pine -> Python prompt, sandboxed checks, repair loop, parity vs TradingView
   strategies/ports.py  safe loading of generated strategy code
+  live/            paper trading: broker, decision layer, session core (no DB), selection,
+                   storage, runner (live loop + replay), reconciliation, alerts, read-side reports
   llm/             Ollama client with pydantic-validated JSON
   cli.py           `trading` command
 tests/

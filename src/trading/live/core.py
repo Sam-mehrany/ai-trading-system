@@ -71,6 +71,7 @@ class SessionCore:
     # ------------------------------------------------------------------ one bar
 
     def process(self, st: SessionState, day: DayState, ts: pd.Timestamp) -> None:
+        st.clock = ts
         loc = {sym: df.index.get_loc(ts) for sym, df in self.frames.items() if ts in df.index}
         for sym, i in loc.items():
             self.broker.process_bar(st, sym, bar_at(self.frames[sym], i))

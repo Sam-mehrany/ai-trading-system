@@ -30,6 +30,13 @@ def close() -> None:
         _pool = None
 
 
+def pending_migrations() -> list[str]:
+    with pool().connection() as conn:
+        exists = conn.execute("SELECT to_regclass('schema_migrations')").fetchone()[0]
+        done = {r[0] for r in conn.execute("SELECT name FROM schema_migrations").fetchall()} if exists else set()
+    return [p.name for p in sorted((ROOT / "db" / "migrations").glob("*.sql")) if p.name not in done]
+
+
 def migrate() -> list[str]:
     """Apply db/migrations/*.sql not yet recorded in schema_migrations, in name order.
 
