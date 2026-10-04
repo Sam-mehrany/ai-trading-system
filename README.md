@@ -101,6 +101,9 @@ set the chart timezone to UTC, Strategy Tester → List of trades → Export.
 
 1. Signals at bar close, fills at the next open; stops/targets intrabar (stop first if both hit).
 2. Every fill pays taker fee + half spread + slippage (square-root impact on bar volume).
+   Strategies without a stop of their own are tested with the protective stop paper sessions
+   put under every entry (`paper.default_stop_atr` x ATR below the close), so the trades judged
+   are the trades that will be made. A session only accepts verdicts reached with its own stop setting.
 3. Walk-forward: one parameter set per window, chosen on *pooled* in-sample results across all
    symbols, then run untouched on the next window.
 4. The newest 25 % of history is a holdout, scored once with the final parameters.

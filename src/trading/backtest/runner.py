@@ -71,7 +71,8 @@ def validate(timeframe: str, strategy_keys: list[str] | None = None,
     for key, (cls, _) in chosen.items():
         t0 = time.perf_counter()
         try:
-            v = StrategyValidator(cls, data, timeline, s.backtest, s.validation, bars_per_year(timeframe))
+            v = StrategyValidator(cls, data, timeline, s.backtest, s.validation, bars_per_year(timeframe),
+                                  stop_atr=s.paper.default_stop_atr)
             reports.append(v.run())
         except Exception:
             # a generated port may still break on some symbol's data; don't lose the whole run
@@ -85,6 +86,8 @@ def validate(timeframe: str, strategy_keys: list[str] | None = None,
         ports = {r.key: chosen[r.key][1] or ensure_builtin_port(chosen[r.key][0]) for r in reports}
         config = {
             "backtest": s.backtest.model_dump(), "validation": s.validation.model_dump(),
+            # the protective stop the strategies were tested with; sessions must use the same one
+            "risk": {"default_stop_atr": s.paper.default_stop_atr},
             "timeline": {"start": str(timeline.start), "dev_end": str(timeline.dev_end), "end": str(timeline.end),
                          "windows": [[str(a), str(b)] for a, b in timeline.windows]},
         }

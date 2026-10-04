@@ -32,6 +32,7 @@ class StrategySpec:
     passed: bool
     avg_gross_bps: float | None
     n_trades: int
+    stop_atr: float | None = None       # protective stop (x ATR) the validation run used; None: older run
 
     def evidence(self) -> Evidence | None:
         if not self.n_trades or self.avg_gross_bps is None:
@@ -63,7 +64,7 @@ def latest_verdicts(exchange: str, timeframe: str) -> dict[str, StrategySpec]:
     with db.pool().connection() as conn:
         rows = conn.execute(
             """SELECT DISTINCT ON (s.key) s.key, s.source, v.port_id, p.code_hash, v.run_id, v.passed,
-                      v.oos_metrics, v.holdout, v.final_params
+                      v.oos_metrics, v.holdout, v.final_params, (r.config->'risk'->>'default_stop_atr')::float
                FROM strategy_verdicts v
                JOIN validation_runs r ON r.id = v.run_id
                JOIN strategy_ports p ON p.id = v.port_id
@@ -73,10 +74,10 @@ def latest_verdicts(exchange: str, timeframe: str) -> dict[str, StrategySpec]:
             (exchange, timeframe),
         ).fetchall()
     out = {}
-    for key, source, port_id, code_hash, run_id, passed, oos, holdout, params in rows:
+    for key, source, port_id, code_hash, run_id, passed, oos, holdout, params, stop_atr in rows:
         edge, n = pooled_edge(oos, holdout)
         out[key] = StrategySpec(key, params or {}, port_id, source == "builtin", code_hash, run_id,
-                                bool(passed), edge, n)
+                                bool(passed), edge, n, stop_atr)
     return out
 
 
@@ -88,9 +89,12 @@ def stale(spec: StrategySpec) -> bool:
     return cls is None or spec.code_hash != builtin_hash(cls)
 
 
-def select(exchange: str, timeframe: str, keys: list[str] | None = None,
-           allow_unvalidated: bool = False) -> tuple[list[StrategySpec], list[str]]:
-    """Strategies for a new session, plus human-readable notes on what was left out and why."""
+def select(exchange: str, timeframe: str, keys: list[str] | None = None, allow_unvalidated: bool = False,
+           stop_atr: float | None = None) -> tuple[list[StrategySpec], list[str]]:
+    """Strategies for a new session, plus human-readable notes on what was left out and why.
+
+    stop_atr: the session's protective stop. A verdict reached with a different one judged other trades.
+    """
     verdicts = latest_verdicts(exchange, timeframe)
     notes, chosen = [], []
     for key in keys or sorted(verdicts):
@@ -101,13 +105,18 @@ def select(exchange: str, timeframe: str, keys: list[str] | None = None,
         problem = None
         if stale(spec):
             problem = f"source changed since validation run {spec.run_id}"
+        elif stop_atr is not None and spec.stop_atr != stop_atr:
+            problem = (f"validation run {spec.run_id} " + (
+                "predates protective stops in validation" if spec.stop_atr is None
+                else f"used a {spec.stop_atr:g} x ATR stop, the session {stop_atr:g}")
+                + f"; re-run `trading validate -t {timeframe}`")
         elif not spec.passed:
             problem = f"failed validation run {spec.run_id}"
         if problem and not (keys and allow_unvalidated):
             notes.append(f"{key}: skipped, {problem}")
             continue
         if problem:
-            notes.append(f"{key}: INCLUDED although it {problem} (--allow-unvalidated)")
+            notes.append(f"{key}: INCLUDED anyway (--allow-unvalidated): {problem}")
         chosen.append(spec)
     return chosen, notes
 

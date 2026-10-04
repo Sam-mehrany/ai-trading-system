@@ -202,14 +202,15 @@ def test_dashboard_renders_sessions_and_validation(pg):
     assert not at.exception and not at.error
 
 
-def _verdict(key: str, passed: bool, code_hash: str | None = None) -> None:
+def _verdict(key: str, passed: bool, code_hash: str | None = None, stop_atr: float | None = 2.5) -> None:
     cls = REGISTRY[key]
     port = ensure_builtin_port(cls)
+    config = {"risk": {"default_stop_atr": stop_atr}} if stop_atr is not None else {}
     with db.pool().connection() as conn:
         if code_hash:
             conn.execute("UPDATE strategy_ports SET code_hash = %s WHERE id = %s", (code_hash, port))
         run = conn.execute("INSERT INTO validation_runs (exchange, timeframe, symbols, config, n_trials) "
-                           "VALUES (%s, %s, %s, '{}', 1) RETURNING id", (EX, TF, SYMBOLS)).fetchone()[0]
+                           "VALUES (%s, %s, %s, %s, 1) RETURNING id", (EX, TF, SYMBOLS, Jsonb(config))).fetchone()[0]
         conn.execute("INSERT INTO strategy_verdicts (run_id, port_id, passed, checks, oos_metrics, holdout, "
                      "final_params) VALUES (%s, %s, %s, '{}', %s, %s, %s)",
                      (run, port, passed, Jsonb({"avg_gross_bps": 120.0, "n_trades": 150}),
@@ -232,6 +233,15 @@ def test_selection_uses_latest_verdict_and_skips_failed_or_changed(pg):
     assert [s.key for s in chosen] == ["rsi2_reversion"] and "INCLUDED" in notes[0]
     with pytest.raises(ValueError, match="no validation result"):
         selection.select(EX, TF, ["supertrend"])
+
+    # validated with another protective stop, or before stops were part of validation: other trades were judged
+    _verdict("supertrend", passed=True, stop_atr=1.5)
+    _verdict("macd_trend", passed=True, stop_atr=None)
+    chosen, notes = selection.select(EX, TF, stop_atr=2.5)
+    assert [s.key for s in chosen] == ["ema_cross"] and chosen[0].stop_atr == 2.5
+    assert any("supertrend" in n and "1.5 x ATR stop, the session 2.5" in n for n in notes)
+    assert any("macd_trend" in n and "predates protective stops" in n for n in notes)
+    assert {s.key for s in selection.select(EX, TF)[0]} == {"ema_cross", "supertrend", "macd_trend"}
 
 
 def test_replay_and_cli(pg):

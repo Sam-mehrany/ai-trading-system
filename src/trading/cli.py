@@ -154,9 +154,10 @@ def backtest(
     """Single full-history backtest (in-sample! for exploration, not for decisions)."""
     import json
 
-    from trading.backtest.engine import Signals, simulate
+    from trading.backtest.engine import simulate
     from trading.backtest.metrics import equity_metrics, trade_metrics
     from trading.backtest.runner import bars_per_year, load_symbol_data
+    from trading.backtest.stops import trade_signals
     from trading.strategies import get_strategy
 
     params = {k: json.loads(v) for k, v in (p.split("=", 1) for p in (param or []))}
@@ -165,11 +166,11 @@ def backtest(
         console.print(f"Not enough data for {symbol} {timeframe}.")
         raise typer.Exit(1)
     d = data[0]
-    bt = get_settings().backtest
+    bt, stop_atr = get_settings().backtest, get_settings().paper.default_stop_atr
     table = Table("Strategy", "Trades", "Win", "Avg net bps", "Avg cost bps", "PF", "Return", "CAGR",
                   "Sharpe", "Max DD", "Exposure")
     for strat in (get_strategy(strategy)(**params), get_strategy("buy_hold")()):
-        res = simulate(d.market, Signals.from_df(strat.signals(d.df)), d.cost, capital=bt.capital)
+        res = simulate(d.market, trade_signals(strat, d.df, stop_atr), d.cost, capital=bt.capital)
         tm = trade_metrics(res.trades)
         rets = pd.Series(res.equity).pct_change().fillna(res.equity[0] / bt.capital - 1)
         em = equity_metrics(rets, bars_per_year(timeframe))
@@ -178,7 +179,8 @@ def backtest(
                       _fmt(em.get("total_return"), "pct"), _fmt(em.get("cagr"), "pct"), _fmt(em.get("sharpe")),
                       _fmt(em.get("max_drawdown"), "pct"), _fmt(em.get("exposure"), "pct"))
     console.print(f"{symbol} {timeframe}  {d.market.index[0]:%Y-%m-%d} -> {d.market.index[-1]:%Y-%m-%d}  "
-                  f"fee {d.cost.fee * 1e4:.1f} bps, half-spread {d.cost.half_spread * 1e4:.2f} bps")
+                  f"fee {d.cost.fee * 1e4:.1f} bps, half-spread {d.cost.half_spread * 1e4:.2f} bps, "
+                  f"protective stop {stop_atr:g} x ATR where the strategy sets none")
     console.print(table)
     console.print("[yellow]In-sample result on all history: use `trading validate` to judge a strategy.[/]")
 
@@ -412,6 +414,11 @@ def _utc(value: str) -> pd.Timestamp:
     return ts.tz_localize("UTC") if ts.tzinfo is None else ts.tz_convert("UTC")
 
 
+def _px(v) -> str:
+    """Prices keep 6 significant digits: 0.00457 must not print as 0.00."""
+    return "-" if v is None or v != v else f"{v:.6g}"
+
+
 def _print_specs(specs, notes) -> None:
     for n in notes:
         console.print(f"[yellow]{n}[/]")
@@ -439,8 +446,8 @@ def _print_summary(session_id: int) -> None:
     if len(pos):
         t = Table("Symbol", "Strategy", "Qty", "Entry", "Last", "Stop", "Target", "Unrealized", title="Open positions")
         for r in pos.itertuples():
-            t.add_row(r.symbol, r.strategy_key, f"{r.qty:.6g}", f"{r.avg_price:.6g}", _fmt(r.last_price),
-                      _fmt(r.stop), _fmt(r.target), _fmt(r.unrealized))
+            t.add_row(r.symbol, r.strategy_key, f"{r.qty:.6g}", _px(r.avg_price), _px(r.last_price), _px(r.stop),
+                      _px(r.target), _fmt(r.unrealized))
         console.print(t)
 
 

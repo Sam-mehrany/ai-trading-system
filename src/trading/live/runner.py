@@ -247,17 +247,17 @@ def start_session(timeframe: str, budget: float, keys: list[str] | None = None, 
                   ) -> tuple[int, list[selection.StrategySpec], list[str]]:
     s = get_settings()
     ex = s.market.exchange
-    specs, notes = selection.select(ex, timeframe, keys, allow_unvalidated)
+    unknown = set(overrides or {}) - set(PaperSettings.model_fields)
+    if unknown:
+        raise ValueError(f"Unknown paper settings: {sorted(unknown)}")
+    cfg = PaperSettings.model_validate({**s.paper.model_dump(), **(overrides or {})})
+    specs, notes = selection.select(ex, timeframe, keys, allow_unvalidated, cfg.default_stop_atr)
     if not specs:
         raise ValueError(f"No strategy passed validation on {ex} {timeframe}. Run `trading validate -t {timeframe}`, "
                          f"or name strategies with --strategy and add --allow-unvalidated.")
     symbols = symbols or db.active_symbols(ex)
     if not symbols:
         raise ValueError("No watchlist: run `trading watchlist` and `trading backfill` first.")
-    unknown = set(overrides or {}) - set(PaperSettings.model_fields)
-    if unknown:
-        raise ValueError(f"Unknown paper settings: {sorted(unknown)}")
-    cfg = PaperSettings.model_validate({**s.paper.model_dump(), **(overrides or {})})
     if mode == "paper" and start_after is None:
         start_after = last_closed_bar(timeframe)       # trade from the next close on, never on old bars
     sid = store.create(mode, ex, timeframe, budget, cfg, specs, symbols, name, start_after)

@@ -73,14 +73,20 @@ class Market:
 class Signals:
     entry: np.ndarray
     exit: np.ndarray
-    stop: np.ndarray
+    stop: np.ndarray                      # trailing updates while in a position
     target: np.ndarray
+    initial_stop: np.ndarray | None = None   # stop set at entry; defaults to `stop` (see backtest/stops.py)
+
+    def __post_init__(self) -> None:
+        if self.initial_stop is None:
+            self.initial_stop = self.stop
 
     @classmethod
     def from_df(cls, sig: pd.DataFrame) -> Signals:
         return cls(
             entry=sig["entry"].to_numpy(bool), exit=sig["exit"].to_numpy(bool),
             stop=sig["stop"].to_numpy(float), target=sig["target"].to_numpy(float),
+            initial_stop=sig["initial_stop"].to_numpy(float) if "initial_stop" in sig else None,
         )
 
 
@@ -124,7 +130,7 @@ def simulate(
         entry_px = entry_mid * (1 + adverse)
         qty = notional * (1 - cost.fee) / entry_px
         cash_left = cash - notional
-        stop = s.stop[sig_i]
+        stop = s.initial_stop[sig_i]
         target = s.target[sig_i]
 
         # ---- walk the position

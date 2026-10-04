@@ -29,6 +29,7 @@ from trading.backtest.engine import Market, Result, Signals, simulate
 from trading.backtest.metrics import (
     deflated_sharpe, equity_metrics, expected_max_sharpe, trade_metrics,
 )
+from trading.backtest.stops import trade_signals
 from trading.config import BacktestSettings, Criteria, ValidationSettings
 from trading.strategies.base import Strategy
 
@@ -90,13 +91,15 @@ def _key(params: dict) -> tuple:
 
 class StrategyValidator:
     def __init__(self, cls: type[Strategy], data: list[SymbolData], timeline: Timeline,
-                 bt: BacktestSettings, cfg: ValidationSettings, bars_per_year: float):
+                 bt: BacktestSettings, cfg: ValidationSettings, bars_per_year: float,
+                 stop_atr: float | None = None):
         self.cls, self.data, self.tl = cls, data, timeline
         self.bt, self.cfg, self.bars_per_year = bt, cfg, bars_per_year
         self.param_sets = cls.param_sets()
-        # signals are causal, so computing them once on full history and slicing is lookahead-free
+        # signals are causal, so computing them once on full history and slicing is lookahead-free;
+        # stop_atr adds the protective stop paper sessions use (backtest/stops.py)
         self._signals: dict[tuple, dict[str, Signals]] = {
-            _key(p): {d.symbol: Signals.from_df(cls(**p).signals(d.df)) for d in data}
+            _key(p): {d.symbol: trade_signals(cls(**p), d.df, stop_atr) for d in data}
             for p in self.param_sets
         }
 
