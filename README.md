@@ -7,7 +7,8 @@ Full design and roadmap: [PLAN.md](PLAN.md).
 plus TradingView ports, a cost model fed by live spreads, walk-forward + holdout validation with
 deflated Sharpe, and paper sessions that trade validated strategies on live candles with simulated
 money: risk sizing, daily loss limit, kill switch, LLM veto, ledger reconciliation, Telegram alerts.
-No real orders are ever sent.
+Phase 4 tooling has started: every candidate's outcome is tracked, and an LLM shadow selector is
+measured against the code's choices. No real orders are ever sent.
 
 ## Setup
 
@@ -96,6 +97,25 @@ set the chart timezone to UTC, Strategy Tester → List of trades → Export.
 - **Dashboard** (`trading dashboard`, http://localhost:8501): per session the equity curve against
   the budget, drawdown, KPIs, open positions with unrealized P&L, closed trades, every decision with
   its reason and LLM review, and the journal; plus the latest validation verdict per strategy.
+
+### Measuring the choices (Phase 4)
+
+```powershell
+.\.venv\Scripts\trading paper outcomes <id>   # what every candidate made; LLM shadow picks vs the code
+```
+
+- **Outcome of every candidate:** each signal a session saw (taken, turned away by a limit or the
+  cost filter, vetoed by the LLM) is replayed as one trade under the session's rules: entry at the
+  next open, the same stop, the strategy's exits, the same costs. For taken signals this reproduces
+  the real trade (tested), so the others show exactly what each rule gained or cost. Scored after
+  every run step and at the end of a replay; open trades are re-marked until they close.
+- **LLM shadow selector** (`paper.llm_shadow: true`): at each candle with a free slot, the local LLM
+  sees every eligible candidate (neutral order, the ranker's numbers plus a market summary) and
+  picks up to the free slots, or none. Its picks are stored with the signals and **never traded**.
+  `paper outcomes` and the dashboard's **Outcomes** tab compare its picks with the code's choices on
+  the same candles. Judge after 100+ picks; only a clear, lasting advantage would justify letting it choose.
+- Replays use neither LLM feature unless `--llm`: the model may have seen those prices during
+  training, so only live sessions test it fairly.
 
 ## How a strategy is judged
 

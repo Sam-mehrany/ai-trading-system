@@ -21,7 +21,7 @@ from trading import indicators as ta
 from trading.backtest.costs import CostModel
 from trading.config import PaperSettings
 from trading.live.broker import PaperBroker, bar_at
-from trading.live.decide import Candidate, Evidence, VetoFn, plan_entries, regime_series
+from trading.live.decide import Candidate, Evidence, ShadowFn, VetoFn, plan_entries, regime_series
 from trading.live.models import Order, SessionState
 from trading.live.veto import market_context
 from trading.strategies.base import Strategy
@@ -46,9 +46,10 @@ class SessionCore:
     def __init__(self, timeframe: str, cfg: PaperSettings, strategies: list[StrategyRun],
                  frames: dict[str, pd.DataFrame], costs: dict[str, CostModel],
                  lot_sizes: dict[str, float | None], min_notional: dict[str, float | None],
-                 veto: VetoFn | None = None):
+                 veto: VetoFn | None = None, shadow: ShadowFn | None = None):
         self.timeframe, self.cfg, self.strategies, self.frames = timeframe, cfg, strategies, frames
         self.costs, self.lot_sizes, self.min_notional, self.veto = costs, lot_sizes, min_notional, veto
+        self.shadow = shadow
         self.broker = PaperBroker(costs, lot_sizes)
         self.bar_delta = pd.Timedelta(seconds=pd.Timedelta(timeframe).total_seconds()) if timeframe[-1] != "M" \
             else pd.Timedelta(days=30)
@@ -154,7 +155,7 @@ class SessionCore:
             allowed = (False, f"daily loss limit: {loss:.1%} today")
         window = {sym: r.loc[:ts].iloc[-60:] for sym, r in self.returns.items()}
         orders = plan_entries(st, candidates, equity, self.cfg, self.costs, self.lot_sizes, self.min_notional,
-                              window, allowed, day.trades, self.veto)
+                              window, allowed, day.trades, self.veto, self.shadow)
         for o in orders:
             st.add_order(o)
         day.trades += len(orders)

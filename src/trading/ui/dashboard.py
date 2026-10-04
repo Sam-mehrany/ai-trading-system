@@ -11,7 +11,7 @@ import pandas as pd
 import streamlit as st
 
 from trading.config import get_settings
-from trading.live import report
+from trading.live import outcomes, report
 
 st.set_page_config(page_title="Paper trading", layout="wide")
 
@@ -41,6 +41,7 @@ def _session_data(session_id: int, budget: float) -> dict:
         "trades": report.trades(session_id),
         "decisions": report.decisions(session_id),
         "journal": report.journal(session_id),
+        "outcomes": outcomes.outcomes(session_id),
     }
 
 
@@ -129,6 +130,13 @@ LABELS = {
     "deflated_sharpe": st.column_config.NumberColumn("DSR", format="%.2f"),
     "avg_net_bps": st.column_config.NumberColumn("Net bps", format="%.1f"),
     "created_at": st.column_config.DatetimeColumn("Validated", format=DATETIME),
+    "outcome": "Outcome",
+    "outcome_ret": st.column_config.NumberColumn("Would-be return", format="percent",
+                                                 help="This signal replayed as one trade under the session's rules"),
+    "llm_pick": st.column_config.CheckboxColumn("LLM pick", help="Picked by the LLM shadow selector (never traded)"),
+    "win_rate": st.column_config.NumberColumn("Win rate", format="percent"),
+    "group": "Group",
+    "open": "Still open",
 }
 
 
@@ -159,7 +167,7 @@ def session_view(row: pd.Series) -> None:
     cols[4].metric("Win rate (closed)", fmt_pct(s.get("win_rate")), help=closed)
     cols[5].metric("Profit factor (closed)", fmt_num(s.get("profit_factor")), help=closed)
 
-    tabs = st.tabs(["Equity", "Open positions", "Trades", "Decisions", "Journal"])
+    tabs = st.tabs(["Equity", "Open positions", "Trades", "Decisions", "Outcomes", "Journal"])
     with tabs[0]:
         if len(eq) < 2:
             st.info("No equity history yet: the session has not processed a bar.")
@@ -188,10 +196,33 @@ def session_view(row: pd.Series) -> None:
             kinds = st.multiselect("Decision", sorted(counts), default=sorted(counts))
             table(dec[dec["decision"].isin(kinds)])
     with tabs[4]:
+        outcomes_view(data["outcomes"])
+    with tabs[5]:
         if len(data["journal"]):
             table(data["journal"], ts=st.column_config.DatetimeColumn("Logged", format="YYYY-MM-DD HH:mm:ss"))
         else:
             st.info("Journal is empty.")
+
+
+def outcomes_view(df: pd.DataFrame) -> None:
+    if not len(df):
+        st.info("No outcomes yet. They are scored after each run step, at the end of a replay, "
+                "or with `trading paper outcomes <id>`.")
+        return
+    per_trade = st.column_config.NumberColumn("Avg net bps (per trade)", format="%.0f")
+    st.markdown("**What each kind of decision led to**")
+    st.caption("Every signal replayed as one trade under the session's rules. Rejected and vetoed rows show what "
+               "those trades would have made; open trades are marked at the last close.")
+    table(outcomes.by_decision(df), avg_net_bps=per_trade)
+    cmp = outcomes.shadow_comparison(df)
+    st.markdown("**LLM shadow selector vs the code**")
+    if not len(cmp):
+        st.info("No shadow picks yet: they need `llm_shadow` on, Ollama running and a live paper session.")
+        return
+    picks = int(cmp.loc[cmp["group"] == "LLM picked", "trades"].iloc[0])
+    st.caption("Same bars, same candidates, same rules: only the choice differs. "
+               + (f"{picks} LLM picks so far: too few to judge, aim for 100+." if picks < 100 else ""))
+    table(cmp, avg_net_bps=per_trade)
 
 
 def sessions_page() -> None:

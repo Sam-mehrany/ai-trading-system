@@ -195,6 +195,8 @@ def test_dashboard_renders_sessions_and_validation(pg):
     pytest.importorskip("streamlit")
     from streamlit.testing.v1 import AppTest
 
+    store.create("paper", EX, TF, 10_000, CFG, specs(), SYMBOLS, "dashboard")   # newest: the one shown
+
     at = AppTest.from_file(str(ROOT / "src" / "trading" / "ui" / "dashboard.py"), default_timeout=60).run()
     assert not at.exception and not at.error
     assert any(m.label == "Equity" for m in at.metric)
@@ -271,3 +273,60 @@ def test_replay_and_cli(pg):
     assert cli.invoke(app, ["paper", "delete", str(sid), "--yes"]).exit_code == 0
     with pytest.raises(KeyError):
         store.info(sid)
+
+
+def test_outcomes_reproduce_taken_trades_and_score_rejected_ones(pg):
+    from trading.live import outcomes
+
+    frames = candles(seed_offset=20, n=700)
+    store_candles(frames)
+    start = frames[SYMBOLS[0]].index[300]
+    sid, rep, _ = runner.replay(TF, start, keys=["ema_cross", "supertrend"], allow_unvalidated=True, symbols=SYMBOLS,
+                                overrides={"max_open_positions": 1, "cost_margin": 0.0, "kill_drawdown": 0.99})
+    df = outcomes.outcomes(sid)                         # replay evaluated them already
+    assert {"taken", "rejected_limit"} <= set(df["decision"])
+    with db.pool().connection() as conn:
+        real = {(s, pd.Timestamp(e)): (pd.Timestamp(x), r, float(n)) for s, e, x, r, n in conn.execute(
+            "SELECT symbol, entry_ts, exit_ts, exit_reason, net_ret FROM session_trades WHERE session_id = %s",
+            (sid,)).fetchall()}
+        sim = conn.execute(
+            """SELECT s.symbol, o.entry_ts, o.exit_ts, o.exit_reason, o.net_ret FROM signals s
+               JOIN signal_outcomes o ON o.signal_id = s.id
+               WHERE s.session_id = %s AND s.decision = 'taken' AND o.status = 'closed'""", (sid,)).fetchall()
+    matched = 0
+    for sym, entry, exit_, reason, net in sim:
+        key = (sym, pd.Timestamp(entry))
+        if key in real:
+            assert real[key][:2] == (pd.Timestamp(exit_), reason)
+            assert real[key][2] == pytest.approx(net, abs=3e-4)        # sizes differ a little: impact cost
+            matched += 1
+    assert matched >= 5 and matched == len(real)
+    with db.pool().connection() as conn:
+        not_final = conn.execute("SELECT count(*) FROM signal_outcomes o JOIN signals s ON s.id = o.signal_id "
+                                 "WHERE s.session_id = %s AND o.status IN ('open', 'pending')", (sid,)).fetchone()[0]
+    assert outcomes.evaluate(sid) == not_final           # closed outcomes are final, only the rest is re-marked
+
+
+def test_shadow_picks_are_stored_and_compared(pg):
+    from trading.live import outcomes
+
+    frames = candles(seed_offset=30, n=600)
+    exchange = "shadow_ex"
+    db.upsert_instruments({**db.instrument(EX, s), "exchange": exchange} for s in SYMBOLS)
+    idx = frames[SYMBOLS[0]].index
+    cfg = CFG.model_copy(update={"max_open_positions": 1, "max_daily_loss": 1.0})
+    sid = store.create("paper", exchange, TF, 10_000, cfg, specs(), SYMBOLS, "shadow", idx[399])
+    store_candles(frames, exchange=exchange)
+
+    def first(pool, ctx):
+        return {"picks": [{"index": 0, "reason": "first"}], "note": ""}
+
+    rep = runner.advance(sid, now=idx[-1] + STEP + LATE, use_llm=False, shadow=first)
+    assert rep.bars == 200
+    with db.pool().connection() as conn:
+        shadow = [r[0] for r in conn.execute("SELECT shadow FROM signals WHERE session_id = %s AND shadow IS NOT NULL",
+                                             (sid,)).fetchall()]
+    assert shadow and any(s["picked"] for s in shadow) and all(s["shown"] for s in shadow)
+    cmp = outcomes.shadow_comparison(outcomes.outcomes(sid)).set_index("group")
+    assert cmp.loc["LLM picked", "trades"] > 0 and cmp.loc["all candidates shown", "trades"] >= cmp.loc[
+        "LLM picked", "trades"]

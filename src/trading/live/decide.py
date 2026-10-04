@@ -45,6 +45,8 @@ class Candidate:
 
 
 VetoFn = Callable[[Candidate, dict], dict | None]
+# (eligible candidates with their plans, {"slots", "held"}) -> {"picks": [{"index", "reason"}], "note"}
+ShadowFn = Callable[[list[tuple[Candidate, dict]], dict], dict]
 
 
 def expected_edge(ev: Evidence, cfg: PaperSettings) -> float:
@@ -70,7 +72,7 @@ def plan_entries(
     st: SessionState, candidates: list[Candidate], equity: float, cfg: PaperSettings,
     costs: dict[str, CostModel], lot_sizes: dict[str, float | None], min_notional: dict[str, float | None],
     returns: dict[str, pd.Series], entries_allowed: tuple[bool, str], trades_today: int,
-    veto: VetoFn | None = None,
+    veto: VetoFn | None = None, shadow: ShadowFn | None = None,
 ) -> list[Order]:
     scored: list[tuple[float, Candidate, dict]] = []
     for c in candidates:
@@ -103,11 +105,12 @@ def plan_entries(
             continue
         scored.append(((edge - cost) / stop_frac, c, plan))
 
+    shadow_info = _ask_shadow(shadow, st, scored, cfg, entries_allowed, trades_today)
     orders: list[Order] = []
     reserved = sum(o.qty * (o.signal_price or 0) for o in st.pending if o.side == "buy")
     for _, c, plan in sorted(scored, key=lambda x: x[0], reverse=True):
         d = dict(entry=c.close, target=c.target, regime=c.regime, stop=plan["stop"], edge=plan["edge"],
-                 cost=plan["cost"])
+                 cost=plan["cost"], shadow=shadow_info.get(id(c)))
         held = list(st.positions) + [o.symbol for o in st.pending if o.side == "buy"] + [o.symbol for o in orders]
         reason = None
         if not entries_allowed[0]:
@@ -154,15 +157,46 @@ def plan_entries(
     return orders
 
 
+def _ask_shadow(shadow: ShadowFn | None, st: SessionState, scored: list, cfg: PaperSettings,
+                entries_allowed: tuple[bool, str], trades_today: int) -> dict[int, dict]:
+    """Let the shadow selector pick among the eligible candidates; {id(candidate): what it said}.
+
+    It chooses for the same free slots the code fills, sees the candidates in a neutral order
+    (not the code's ranking) and its answer is only recorded: orders never depend on it.
+    """
+    if shadow is None or not scored or not entries_allowed[0]:
+        return {}
+    held = list(st.positions) + [o.symbol for o in st.pending if o.side == "buy"]
+    slots = min(cfg.max_open_positions - len(held), cfg.max_trades_per_day - trades_today)
+    if slots <= 0:
+        return {}
+    pool = sorted(((c, plan) for _, c, plan in scored), key=lambda x: (x[0].symbol, x[0].strategy_key))
+    try:
+        res = shadow(pool, {"slots": slots, "held": held})
+        error = None
+    except Exception as e:  # noqa: BLE001 - an experiment must never break trading
+        res, error = {"picks": []}, str(e)[:200]
+    ranks = {p["index"]: (rank, p.get("reason", "")) for rank, p in enumerate(res.get("picks", []), 1)}
+    info = {}
+    for k, (c, _) in enumerate(pool):
+        entry = {"shown": True, "slots": slots, "picked": k in ranks}
+        if k in ranks:
+            entry["rank"], entry["reason"] = ranks[k]
+        if error:
+            entry["error"] = error
+        info[id(c)] = entry
+    return info
+
+
 def _dec(c: Candidate, decision: str, reason: str, entry=None, stop=None, target=None, regime=None,
-         edge=None, cost=None, qty=None, llm=None) -> Decision:
+         edge=None, cost=None, qty=None, llm=None, shadow=None) -> Decision:
     return Decision(
         symbol=c.symbol, strategy_key=c.strategy_key, bar_ts=c.bar_ts, entry=entry, stop=stop, target=target,
         regime=regime,
         expected_edge_bps=None if edge is None else edge * 1e4,
         est_cost_bps=None if cost is None else cost * 1e4,
         net_edge_bps=None if edge is None or cost is None else (edge - cost) * 1e4,
-        decision=decision, reason=reason, qty=qty, llm_verdict=llm,
+        decision=decision, reason=reason, qty=qty, llm_verdict=llm, shadow=shadow,
     )
 
 

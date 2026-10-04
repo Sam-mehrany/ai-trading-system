@@ -86,6 +86,7 @@ class Decision:
     qty: float | None = None
     llm_verdict: dict | None = None
     signal_id: int | None = None
+    shadow: dict | None = None     # what the LLM shadow selector said about this candidate (never traded on)
 
 
 @dataclass

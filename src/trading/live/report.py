@@ -66,9 +66,12 @@ def positions(session_id: int) -> pd.DataFrame:
 
 
 def decisions(session_id: int, limit: int = 1000) -> pd.DataFrame:
-    return frame("""SELECT bar_ts, symbol, strategy_key, decision, decision_reason, regime, entry, stop, target, qty,
-                           expected_edge_bps, est_cost_bps, net_edge_bps, llm_verdict
-                    FROM signals WHERE session_id = %s ORDER BY id DESC LIMIT %s""", (session_id, limit))
+    """Every candidate with its decision, what it would have made (live/outcomes.py) and the LLM shadow pick."""
+    return frame("""SELECT s.bar_ts, s.symbol, s.strategy_key, s.decision, s.decision_reason, o.status AS outcome,
+                           o.net_ret AS outcome_ret, (s.shadow->>'picked')::boolean AS llm_pick, s.regime, s.entry,
+                           s.stop, s.target, s.qty, s.expected_edge_bps, s.est_cost_bps, s.net_edge_bps, s.llm_verdict
+                    FROM signals s LEFT JOIN signal_outcomes o ON o.signal_id = s.id
+                    WHERE s.session_id = %s ORDER BY s.id DESC LIMIT %s""", (session_id, limit))
 
 
 def journal(session_id: int, limit: int = 300) -> pd.DataFrame:

@@ -404,6 +404,15 @@ def _settings_overrides(items: list[str] | None) -> dict:
     return out
 
 
+def _require_schema() -> None:
+    """Sessions write to tables added by migrations: refuse to run on an outdated schema."""
+    pending = db.pending_migrations()
+    if pending:
+        console.print(f"[red]Database schema is out of date ({', '.join(pending)}). "
+                      f"Run `trading migrate` first.[/]")
+        raise typer.Exit(1)
+
+
 def _fail(e: Exception) -> typer.Exit:
     console.print(f"[red]{e}[/]")
     return typer.Exit(1)
@@ -468,6 +477,7 @@ def paper_start(
     from trading.live.runner import start_session
     from trading.live.store import info
 
+    _require_schema()
     try:
         sid, specs, notes = start_session(timeframe, budget, strategy or None, allow_unvalidated, symbol or None,
                                           name, _settings_overrides(setting))
@@ -490,6 +500,7 @@ def paper_run(
     from trading.live import alerts
     from trading.live.runner import run
 
+    _require_schema()
     if not alerts.enabled():
         console.print("[dim]Telegram alerts off (TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID not set); events are logged.[/]")
     try:
@@ -514,6 +525,7 @@ def paper_replay(
     """Run a paper session over stored history, through the same code as live trading."""
     from trading.live.runner import replay
 
+    _require_schema()
     try:
         sid, rep, notes = replay(timeframe, _utc(start), _utc(end) if end else None, budget, strategy or None,
                                  allow_unvalidated, symbol or None, name, _settings_overrides(setting), use_llm=llm)
@@ -579,6 +591,37 @@ def paper_reconcile(session_id: int) -> None:
     console.print("[green]Ledger and state agree.[/]" if not problems else f"{len(problems)} problem(s).")
     if problems:
         raise typer.Exit(1)
+
+
+@paper_app.command("outcomes")
+def paper_outcomes(session_id: int) -> None:
+    """What every candidate would have made: taken vs rejected vs vetoed, and the LLM shadow picks vs the code."""
+    from trading.live import outcomes
+
+    outcomes.evaluate(session_id)
+    df = outcomes.outcomes(session_id)
+    if not len(df):
+        console.print("No evaluated signals yet: candidates need at least one later candle.")
+        return
+    t = Table("Decision", "Trades", "Still open", "Avg net bps", "Win", "PF", title="What each kind of decision led to")
+    for r in outcomes.by_decision(df).itertuples():
+        t.add_row(r.decision, str(r.trades), str(r.open), _fmt(r.avg_net_bps), _fmt(r.win_rate, "pct"),
+                  _fmt(r.profit_factor))
+    console.print(t)
+    console.print("[dim]Every signal replayed as one trade under the session's rules: rejected and vetoed rows show "
+                  "what those trades would have made. Open trades are marked at the last close.[/]")
+    sh = outcomes.shadow_comparison(df)
+    if not len(sh):
+        console.print("No LLM shadow picks recorded yet (needs llm_shadow on, Ollama running, a live session).")
+        return
+    t = Table("Group", "Trades", "Avg net bps", "Win", "PF", title="LLM shadow selector vs the code")
+    for r in sh.itertuples():
+        t.add_row(r.group, str(r.trades), _fmt(getattr(r, "avg_net_bps", None)),
+                  _fmt(getattr(r, "win_rate", None), "pct"), _fmt(getattr(r, "profit_factor", None)))
+    console.print(t)
+    picks = int(sh.loc[sh["group"] == "LLM picked", "trades"].iloc[0])
+    console.print(f"[yellow]{picks} LLM picks so far: too few to judge (aim for 100+).[/]" if picks < 100 else
+                  "[dim]Compare 'LLM picked' with 'code took': same bars, same candidates, same rules.[/]")
 
 
 @paper_app.command("alert-test")

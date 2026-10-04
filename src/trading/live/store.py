@@ -183,12 +183,12 @@ def save(conn: Connection, session_id: int, st: SessionState, day: DayState, por
         d.signal_id = conn.execute(
             """INSERT INTO signals (session_id, port_id, symbol, side, entry, stop, target, regime,
                    expected_edge_bps, est_cost_bps, net_edge_bps, llm_verdict, decision, decision_reason,
-                   strategy_key, bar_ts, qty)
-               VALUES (%s, %s, %s, 'long', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING id""",
+                   strategy_key, bar_ts, qty, shadow)
+               VALUES (%s, %s, %s, 'long', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING id""",
             (session_id, ports.get(d.strategy_key), d.symbol, dec(d.entry), dec(d.stop), dec(d.target), d.regime,
              dec(d.expected_edge_bps), dec(d.est_cost_bps), dec(d.net_edge_bps),
              Jsonb(clean(d.llm_verdict)) if d.llm_verdict is not None else None, d.decision, d.reason,
-             d.strategy_key, d.bar_ts, dec(d.qty)),
+             d.strategy_key, d.bar_ts, dec(d.qty), Jsonb(clean(d.shadow)) if d.shadow is not None else None),
         ).fetchone()[0]
 
     for o in st.touched:

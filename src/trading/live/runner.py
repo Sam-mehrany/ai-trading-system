@@ -27,7 +27,7 @@ from trading.backtest.costs import CostModel
 from trading.config import PaperSettings, get_settings
 from trading.live import alerts, reconcile, selection, store
 from trading.live.core import SessionCore
-from trading.live.decide import VetoFn
+from trading.live.decide import ShadowFn, VetoFn
 from trading.live.models import ClosedTrade, FillEvent, SessionState
 from trading.live.store import SessionInfo
 
@@ -73,14 +73,15 @@ def load_frames(exchange: str, symbols: list[str], timeframe: str, start: pd.Tim
     return frames
 
 
-def build_core(sess: SessionInfo, frames: dict[str, pd.DataFrame], veto: VetoFn | None) -> SessionCore:
+def build_core(sess: SessionInfo, frames: dict[str, pd.DataFrame], veto: VetoFn | None,
+               shadow: ShadowFn | None = None) -> SessionCore:
     bt = get_settings().backtest
     meta = {sym: db.instrument(sess.exchange, sym) or {} for sym in frames}
     costs = {sym: CostModel.from_instrument(m, bt) for sym, m in meta.items()}
     lots = {sym: float(m["lot_size"]) if m.get("lot_size") else None for sym, m in meta.items()}
     min_notional = {sym: float(m["min_notional"]) if m.get("min_notional") else None for sym, m in meta.items()}
     return SessionCore(sess.timeframe, sess.cfg, selection.build_runs(sess.specs), frames, costs, lots,
-                       min_notional, veto)
+                       min_notional, veto, shadow)
 
 
 def make_veto(sess: SessionInfo) -> VetoFn | None:
@@ -89,6 +90,14 @@ def make_veto(sess: SessionInfo) -> VetoFn | None:
     from trading.live.veto import LLMReviewer
 
     return LLMReviewer(sess.timeframe)
+
+
+def make_shadow(sess: SessionInfo) -> ShadowFn | None:
+    if not sess.cfg.llm_shadow:
+        return None
+    from trading.live.shadow import LLMSelector
+
+    return LLMSelector(sess.timeframe)
 
 
 def horizon(frames: dict[str, pd.DataFrame], now: pd.Timestamp, step: pd.Timedelta,
@@ -116,7 +125,7 @@ def _report(st: SessionState, rep: StepReport, bars: int) -> None:
 
 
 def advance(session_id: int, now: pd.Timestamp | None = None, veto: VetoFn | None = None,
-            use_llm: bool = True) -> StepReport:
+            use_llm: bool = True, shadow: ShadowFn | None = None) -> StepReport:
     """Process every new closed bar of a session and commit the result."""
     now = now or pd.Timestamp.now(tz="UTC")
     rep = StepReport(session_id)
@@ -131,11 +140,12 @@ def advance(session_id: int, now: pd.Timestamp | None = None, veto: VetoFn | Non
     if wait:
         rep.waiting = f"waiting for data: {', '.join(lagging)}"
         return rep
-    if veto is None and use_llm:
-        veto = make_veto(sess)
+    if use_llm:
+        veto = veto or make_veto(sess)
+        shadow = shadow or make_shadow(sess)
 
     with store.step(session_id) as (_, sess, st, day):
-        core = build_core(sess, frames, veto)
+        core = build_core(sess, frames, veto, shadow)
         bars = core.bar_times(st.last_bar_ts, until)
         if lagging:
             st.clock = until
@@ -148,7 +158,18 @@ def advance(session_id: int, now: pd.Timestamp | None = None, veto: VetoFn | Non
     rep.problems = reconcile.check(session_id)
     if rep.problems:
         reconcile.record(session_id, rep.problems)
+    _evaluate_outcomes(session_id)
     return rep
+
+
+def _evaluate_outcomes(session_id: int) -> None:
+    """Score what every candidate would have done (Phase 4 evidence); never allowed to break a run."""
+    from trading.live import outcomes
+
+    try:
+        outcomes.evaluate(session_id)
+    except Exception:
+        log.exception("outcome evaluation failed for session %s", session_id)
 
 
 def sync(exchange: ccxt.Exchange, timeframe: str, symbols: list[str]) -> None:
@@ -269,7 +290,7 @@ def replay(timeframe: str, start: pd.Timestamp, end: pd.Timestamp | None = None,
            name: str | None = None, overrides: dict | None = None, use_llm: bool = False,
            ) -> tuple[int, StepReport, list[str]]:
     """Run a new replay session over [start, end) of stored history and keep it in the DB."""
-    overrides = {**(overrides or {}), "llm_veto": use_llm}
+    overrides = {**(overrides or {}), "llm_veto": use_llm, "llm_shadow": use_llm}
     sid, _, notes = start_session(timeframe, budget, keys, allow_unvalidated, symbols, name, overrides,
                                   mode="replay", start_after=start - pd.Timedelta(1, "us"))
     sess = store.info(sid)
@@ -277,7 +298,7 @@ def replay(timeframe: str, start: pd.Timestamp, end: pd.Timestamp | None = None,
     frames = load_frames(sess.exchange, sess.symbols, timeframe, start - sess.cfg.lookback_bars * step, end)
     rep = StepReport(sid)
     with store.step(sid) as (_, sess, st, day):
-        core = build_core(sess, frames, make_veto(sess))
+        core = build_core(sess, frames, make_veto(sess), make_shadow(sess))
         bars = core.bar_times(st.last_bar_ts)
         for ts in bars:
             core.process(st, day, ts)
@@ -288,4 +309,5 @@ def replay(timeframe: str, start: pd.Timestamp, end: pd.Timestamp | None = None,
     rep.problems = reconcile.check(sid)
     if rep.problems:
         reconcile.record(sid, rep.problems)
+    _evaluate_outcomes(sid)
     return sid, rep, notes

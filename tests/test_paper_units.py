@@ -1,6 +1,7 @@
 from decimal import Decimal
 
 import pandas as pd
+import pytest
 
 from trading.live import alerts, reconcile
 from trading.live.models import ClosedTrade, FillEvent, Order, Position, SessionState
@@ -138,3 +139,51 @@ def test_alert_messages_cover_fills_exits_and_risk_events(monkeypatch):
     assert any("KILL SWITCH" in m for m in msgs) and any("RECONCILIATION" in m for m in msgs)
     assert msgs[-1].endswith("session is now killed")
     assert alerts.send("hello") is False          # not configured: logged only, never raises
+
+
+def _cand(sym: str):
+    from trading.live.decide import Candidate
+
+    return Candidate(symbol=sym, strategy_key="ema_cross", strategy_description="", bar_ts=pd.Timestamp("2026-01-01",
+                     tz="UTC"), close=100.0, stop=None, target=None, atr=2.0, range_frac=0.02, dollar_volume=1e7,
+                     regime="trend_lowvol", evidence=None, context=lambda: {"rsi14": 55.0})
+
+
+def test_llm_selector_keeps_valid_unique_picks_within_free_slots():
+    from trading.live.shadow import LLMSelector, Pick, Selection
+
+    seen = {}
+
+    class FakeLLM:
+        def structured(self, system, user, schema):
+            seen["user"] = user
+            return Selection(picks=[Pick(candidate=3, reason="a"), Pick(candidate=3, reason="again"),
+                                    Pick(candidate=9, reason="no such candidate"), Pick(candidate=1, reason="b"),
+                                    Pick(candidate=2, reason="over the slot limit")], note="")
+
+    plan = {"stop": 95.0, "stop_frac": 0.05, "edge": 0.03, "cost": 0.005, "notional": 1000}
+    pool = [(_cand(s), plan) for s in ("A/USDT", "B/USDT", "C/USDT")]
+    res = LLMSelector("4h", llm=FakeLLM())(pool, {"slots": 2, "held": ["X/USDT"]})
+    assert res["picks"] == [{"index": 2, "reason": "a"}, {"index": 0, "reason": "b"}]
+    assert "Free slots: 2" in seen["user"] and "Already held: X/USDT" in seen["user"]
+    assert "1. A/USDT via ema_cross" in seen["user"] and "edge 300 bps vs cost 50 bps" in seen["user"]
+
+
+def test_outcome_stats_and_shadow_comparison():
+    from trading.live import outcomes
+
+    df = pd.DataFrame({
+        "decision": ["taken", "taken", "rejected_limit", "rejected_limit", "vetoed"],
+        "status": ["closed", "open", "closed", "closed", "closed"],
+        "net_ret": [0.10, -0.05, 0.02, -0.04, 0.30],
+        "shadow": [{"shown": True, "picked": True}, {"shown": True, "picked": False},
+                   {"shown": True, "picked": True}, None, {"shown": True, "error": "down", "picked": False}],
+    })
+    by = outcomes.by_decision(df).set_index("decision")
+    assert by.loc["taken", "trades"] == 2 and by.loc["taken", "open"] == 1
+    assert by.loc["taken", "avg_net_bps"] == pytest.approx(250) and by.loc["taken", "profit_factor"] == 2
+    cmp = outcomes.shadow_comparison(df).set_index("group")
+    assert cmp.loc["all candidates shown", "trades"] == 3          # the errored bar and unshown rows are left out
+    assert cmp.loc["LLM picked", "avg_net_bps"] == pytest.approx(600)
+    assert cmp.loc["code took", "trades"] == 2 and cmp.loc["both", "trades"] == 1
+    assert cmp.loc["LLM only", "trades"] == 1 and cmp.loc["code only", "trades"] == 1

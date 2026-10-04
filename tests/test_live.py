@@ -91,6 +91,47 @@ def test_protective_stop_rule():
     assert bare["entry"].all() and bare["initial_stop"].iloc[21] != bare["initial_stop"].iloc[21]
 
 
+def _shadow_run(shadow):
+    frames = {f"S{i}/USDT": make_ohlcv(seed=20 + i) for i in range(5)}
+    cfg = full_alloc(risk_per_trade=0.01, max_position_frac=0.2, max_open_positions=2)
+    core = core_for(frames, cfg=cfg, fast=10, slow=50)
+    core.shadow = shadow
+    st, day = session()
+    core.run(st, day, after=None)
+    return st
+
+
+def test_shadow_selector_is_recorded_but_never_changes_orders():
+    calls = []
+
+    def pick_last(pool, ctx):
+        calls.append((len(pool), ctx["slots"]))
+        assert [c.symbol for c, _ in pool] == sorted(c.symbol for c, _ in pool)   # neutral order, not the ranking
+        return {"picks": [{"index": len(pool) - 1, "reason": "last one"}], "note": ""}
+
+    plain, shadowed = _shadow_run(None), _shadow_run(pick_last)
+    assert calls and all(1 <= slots <= 2 for _, slots in calls)
+    trades = lambda st: [(t.symbol, t.entry_ts, t.exit_ts, t.pnl) for t in st.closed]  # noqa: E731
+    assert trades(shadowed) == trades(plain) and len(trades(plain)) > 5
+    assert [d.decision for d in shadowed.decisions] == [d.decision for d in plain.decisions]
+    shown = [d for d in shadowed.decisions if d.shadow]
+    assert shown and all(d.shadow["shown"] for d in shown)
+    picked = [d for d in shown if d.shadow["picked"]]
+    assert len(picked) == len(calls) and all(d.shadow["rank"] == 1 and d.shadow["reason"] == "last one"
+                                             for d in picked)
+    assert not any(d.shadow for d in shadowed.decisions if d.decision in ("rejected_cost", "no_evidence"))
+
+
+def test_shadow_selector_error_is_recorded_and_harmless():
+    def broken(pool, ctx):
+        raise RuntimeError("ollama down")
+
+    plain, shadowed = _shadow_run(None), _shadow_run(broken)
+    assert [(t.symbol, t.entry_ts) for t in shadowed.closed] == [(t.symbol, t.entry_ts) for t in plain.closed]
+    errors = [d.shadow for d in shadowed.decisions if d.shadow]
+    assert errors and all(s["error"] == "ollama down" and not s["picked"] for s in errors)
+
+
 def test_no_evidence_means_no_trades():
     core = core_for({"X/USDT": make_ohlcv()}, evidence=None, fast=10, slow=50)
     st, day = session()
