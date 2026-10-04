@@ -585,6 +585,22 @@ def paper_alert_test() -> None:
         raise typer.Exit(1)
 
 
+@app.command()
+def dashboard(port: int = typer.Option(8501, help="Local port")) -> None:
+    """Open the read-only dashboard: sessions, equity, trades, decisions, validation verdicts."""
+    import importlib.util
+    import subprocess
+    import sys
+
+    if importlib.util.find_spec("streamlit") is None:
+        console.print('Needs Streamlit: .\\.venv\\Scripts\\pip install -e ".[ui]"')
+        raise typer.Exit(1)
+    path = Path(__file__).parent / "ui" / "dashboard.py"
+    raise typer.Exit(subprocess.call([sys.executable, "-m", "streamlit", "run", str(path),
+                                      "--server.port", str(port), "--browser.gatherUsageStats", "false",
+                                      "--client.toolbarMode", "viewer"]))
+
+
 class _Ping(BaseModel):
     status: Literal["ok"]
     trend: Literal["up", "down", "sideways"]

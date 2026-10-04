@@ -18,6 +18,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8.0"]
+ui = ["streamlit>=1.46"]          # `trading dashboard`
 
 [project.scripts]
 trading = "trading.cli:app"

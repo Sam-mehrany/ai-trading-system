@@ -82,6 +82,29 @@ def fills(session_id: int) -> pd.DataFrame:
                     WHERE o.session_id = %s ORDER BY f.ts, f.id""", (session_id,))
 
 
+def verdicts(exchange: str) -> pd.DataFrame:
+    """Latest validation verdict per timeframe and strategy: what a new session could trade."""
+    df = frame(
+        """SELECT DISTINCT ON (r.timeframe, s.key) r.timeframe, s.key AS strategy, v.passed,
+                  (v.oos_metrics->>'n_trades')::int AS oos_trades,
+                  (v.oos_metrics->>'profit_factor')::float AS profit_factor,
+                  (v.oos_metrics->>'avg_net_bps')::float AS avg_net_bps,
+                  (v.oos_metrics->>'max_drawdown')::float AS max_drawdown,
+                  (v.oos_metrics->>'deflated_sharpe')::float AS deflated_sharpe,
+                  (v.holdout->>'profit_factor')::float AS holdout_pf,
+                  v.checks, r.id AS run_id, r.created_at
+           FROM strategy_verdicts v
+           JOIN validation_runs r ON r.id = v.run_id
+           JOIN strategy_ports p ON p.id = v.port_id
+           JOIN strategies s ON s.id = p.strategy_id
+           WHERE r.exchange = %s AND s.key <> 'buy_hold'
+           ORDER BY r.timeframe, s.key, r.created_at DESC, r.id DESC""", (exchange,))
+    if len(df):
+        df["failed_checks"] = df.pop("checks").map(
+            lambda c: ", ".join(k for k, v in (c or {}).items() if not v.get("ok")))
+    return df
+
+
 def summary(session_id: int, budget: float) -> dict:
     eq, tr = equity(session_id), trades(session_id)
     out: dict = {"equity": float(eq["equity"].iloc[-1]) if len(eq) else budget}

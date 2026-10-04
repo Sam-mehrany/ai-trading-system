@@ -191,6 +191,17 @@ def test_kill_switch_persists_and_session_closes_out(pg):
     assert reconcile.check(sid) == []
 
 
+def test_dashboard_renders_sessions_and_validation(pg):
+    pytest.importorskip("streamlit")
+    from streamlit.testing.v1 import AppTest
+
+    at = AppTest.from_file(str(ROOT / "src" / "trading" / "ui" / "dashboard.py"), default_timeout=60).run()
+    assert not at.exception and not at.error
+    assert any(m.label == "Equity" for m in at.metric)
+    at.sidebar.radio[0].set_value("Validation").run()
+    assert not at.exception and not at.error
+
+
 def _verdict(key: str, passed: bool, code_hash: str | None = None) -> None:
     cls = REGISTRY[key]
     port = ensure_builtin_port(cls)

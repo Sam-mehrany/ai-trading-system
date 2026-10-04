@@ -17,7 +17,7 @@ Requirements: Python 3.11+, Docker Desktop, Ollama.
 copy .env.example .env
 docker compose up -d                      # Postgres 16 + TimescaleDB + pgvector on :5433
 python -m venv .venv
-.\.venv\Scripts\pip install -e ".[dev]"
+.\.venv\Scripts\pip install -e ".[dev,ui]"     # ui = the Streamlit dashboard
 ```
 
 ## Commands
@@ -70,6 +70,7 @@ set the chart timezone to UTC, Strategy Tester → List of trades → Export.
 .\.venv\Scripts\trading paper reconcile <id>        # cash + positions vs the fill ledger
 .\.venv\Scripts\trading paper stop <id>
 .\.venv\Scripts\trading paper replay -t 4h --from 2025-06-01   # same code over stored history
+.\.venv\Scripts\trading dashboard                   # browser view of all of the above (read-only)
 ```
 
 - **What a session trades:** the latest validation verdict per strategy for its timeframe. Only
@@ -92,6 +93,9 @@ set the chart timezone to UTC, Strategy Tester → List of trades → Export.
 - **Replay** creates a session over past candles (no LLM unless `--llm`). Its strategies were
   validated on that same history, so it tests the machinery, not the edge. `trading paper delete <id>`
   removes it.
+- **Dashboard** (`trading dashboard`, http://localhost:8501): per session the equity curve against
+  the budget, drawdown, KPIs, open positions with unrealized P&L, closed trades, every decision with
+  its reason and LLM review, and the journal; plus the latest validation verdict per strategy.
 
 ## How a strategy is judged
 
@@ -134,6 +138,7 @@ src/trading/
   strategies/ports.py  safe loading of generated strategy code
   live/            paper trading: broker, decision layer, session core (no DB), selection,
                    storage, runner (live loop + replay), reconciliation, alerts, read-side reports
+  ui/dashboard.py  Streamlit dashboard (read-only)
   llm/             Ollama client with pydantic-validated JSON
   cli.py           `trading` command
 tests/
