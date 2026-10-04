@@ -1,0 +1,50 @@
+# Main configuration. Secrets (DB password, broker keys) go in .env, not here.
+
+market:
+  asset_class: crypto
+  exchange: binance            # any ccxt exchange id: binance, bybit, okx, kraken, kucoin ...
+  quote: USDT                  # quote currency for the watchlist
+  watchlist_size: 20           # top-N symbols by 24h quote volume
+  watchlist: []                # explicit symbols override auto-selection, e.g. ["BTC/USDT", "ETH/USDT"]
+  # stablecoins, fiat and gold-backed tokens: no tradable volatility of their own
+  exclude: ["USDC/USDT", "FDUSD/USDT", "TUSD/USDT", "DAI/USDT", "USDP/USDT", "EUR/USDT",
+            "USD1/USDT", "USDE/USDT", "BFUSD/USDT", "RLUSD/USDT", "XUSD/USDT", "PYUSD/USDT",
+            "XAUT/USDT", "PAXG/USDT"]
+
+data:
+  timeframes: ["1h", "4h", "1d"]
+  backfill_days: 1095          # 3 years: room for walk-forward windows plus an untouched holdout
+  poll_seconds: 60             # how often the streamer checks for newly closed candles
+
+backtest:
+  capital: 10000               # per symbol, fully invested while in a trade
+  default_fee: 0.001           # used when the exchange reports no taker fee
+  default_spread: 0.0005       # used until `trading measure-spreads` has run
+  slip_base: 0.0001            # 1 bp minimum slippage per fill
+  impact_k: 1.0                # square-root impact coefficient
+
+validation:
+  holdout_frac: 0.25           # newest 25 % of history: untouched until the final check
+  initial_train_frac: 0.4      # first walk-forward training span, share of the dev period
+  n_windows: 5                 # walk-forward test windows over the rest of the dev period
+  min_train_trades: 20         # a parameter set needs this many pooled trades to be picked
+  min_bars: 500                # skip symbols with less history
+  criteria:                    # all must hold (pooled over symbols, out-of-sample)
+    min_oos_trades: 100
+    min_profit_factor: 1.3
+    max_drawdown: 0.25         # equal-weight portfolio of the symbols
+    max_cost_share: 0.4        # costs may eat at most 40 % of gross profit
+    min_positive_windows: 0.6
+    min_deflated_sharpe: 0.95
+    holdout_positive: true     # holdout profit factor > 1
+
+llm:
+  base_url: http://localhost:11434
+  model: gemma3:12b            # swap for qwen2.5-coder:14b / qwen3:14b once pulled
+  temperature: 0
+  max_tokens: 1024             # hard cap on reply length
+  timeout_seconds: 180
+
+logging:
+  level: INFO
+  file: logs/trading.log

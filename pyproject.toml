@@ -1,0 +1,34 @@
+[project]
+name = "ai-trading-system"
+version = "0.1.0"
+description = "Budget + timeframe driven strategy trading system with a local LLM assistant"
+requires-python = ">=3.11"
+dependencies = [
+    "ccxt>=4.4",
+    "pandas>=2.2.3",
+    "numpy>=2.0",
+    "psycopg[binary,pool]>=3.2",
+    "pyyaml>=6.0",
+    "python-dotenv>=1.0",
+    "pydantic>=2.8",
+    "httpx>=0.27",
+    "typer>=0.12",
+    "rich>=13.7",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+trading = "trading.cli:app"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
