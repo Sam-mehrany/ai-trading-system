@@ -4,7 +4,10 @@ Per bar, in this order (identical to backtest.engine):
   1. pending orders created at the previous close fill at this bar's open
      (exits first, so a symbol can be closed and nothing else happens to it);
   2. stops / targets of open positions trigger intrabar: at the level, or at the
-     open when the bar gaps through it; stop wins if both are touched.
+     open when the bar gaps through it; stop wins if both are touched. A short's
+     stop sits above the price and its target below.
+
+Accounting per account type is described in live/models.py.
 """
 
 from __future__ import annotations
@@ -44,25 +47,41 @@ class PaperBroker:
     def _close(self, st: SessionState, pos: Position, bar: Bar, mid: float, reason: str,
                order: Order | None = None) -> None:
         cost = self.costs[pos.symbol]
-        px = mid * (1 - self._adverse(pos.symbol, pos.qty * mid, bar))
-        proceeds = pos.qty * px
-        fee = proceeds * cost.fee
-        st.cash += proceeds - fee
-        invested = pos.qty * pos.entry_price + pos.entry_fee
-        pnl = proceeds - fee - invested
-        st.fills.append(FillEvent(order, pos.symbol, "sell", bar.ts, pos.qty, px, fee, reason,
-                                  (1 - px / mid) * 1e4))
+        if not st.margin:
+            px = mid * (1 - self._adverse(pos.symbol, pos.qty * mid, bar))
+            proceeds = pos.qty * px
+            fee = proceeds * cost.fee
+            st.cash += proceeds - fee
+            invested = pos.qty * pos.entry_price + pos.entry_fee
+            pnl = proceeds - fee - invested
+            ret = pnl / invested if invested else 0.0
+            financing = 0.0
+        else:
+            side = pos.side
+            px = mid * (1 - side * self._adverse(pos.symbol, pos.qty * mid, bar))
+            conv = st.conv(pos.symbol, mid)
+            fee = pos.qty * px * cost.fee * conv
+            days = (bar.ts - pos.entry_ts).total_seconds() / 86400
+            financing = cost.financing(side, pos.qty * pos.entry_price, days) * conv
+            booked = side * pos.qty * (px - pos.entry_price) * conv - fee + financing
+            st.cash += booked
+            pnl = booked - pos.entry_fee
+            invested = pos.qty * pos.entry_price * conv
+            ret = pnl / invested if invested else 0.0
+        exit_side = "sell" if pos.side > 0 else "buy"
+        st.fills.append(FillEvent(order, pos.symbol, exit_side, bar.ts, pos.qty, px, fee, reason,
+                                  pos.side * (1 - px / mid) * 1e4 if st.margin else (1 - px / mid) * 1e4))
         st.closed.append(ClosedTrade(
             pos.symbol, pos.strategy_key, pos.entry_ts, bar.ts, pos.qty, pos.entry_price, px,
-            pos.entry_fee + fee, pnl, pnl / invested if invested else 0.0, reason,
+            pos.entry_fee + fee, pnl, ret, reason, pos.side, financing,
         ))
         del st.positions[pos.symbol]
 
     def process_bar(self, st: SessionState, symbol: str, bar: Bar) -> None:
         orders = [o for o in st.pending if o.symbol == symbol]
-        for o in sorted(orders, key=lambda o: o.side != "sell"):     # sells first
+        for o in sorted(orders, key=lambda o: o.is_entry):     # exits first
             st.pending.remove(o)
-            if o.side == "sell":
+            if not o.is_entry:
                 pos = st.positions.get(symbol)
                 if pos:
                     self._close(st, pos, bar, bar.open, o.reason, o)
@@ -76,13 +95,20 @@ class PaperBroker:
         if pos is None:
             return
         hit = None
-        if pos.stop is not None and bar.low <= pos.stop:
-            hit = ("stop", min(bar.open, pos.stop))
-        elif pos.target is not None and bar.high >= pos.target:
-            hit = ("target", max(bar.open, pos.target))
+        if pos.side > 0:
+            if pos.stop is not None and bar.low <= pos.stop:
+                hit = ("stop", min(bar.open, pos.stop))
+            elif pos.target is not None and bar.high >= pos.target:
+                hit = ("target", max(bar.open, pos.target))
+        else:
+            if pos.stop is not None and bar.high >= pos.stop:
+                hit = ("stop", max(bar.open, pos.stop))
+            elif pos.target is not None and bar.low <= pos.target:
+                hit = ("target", min(bar.open, pos.target))
         if hit:
             # recorded as a filled exchange-side order, like a resting stop / limit would be
-            o = Order(symbol, "sell", pos.qty, hit[0], pos.strategy_key, bar.ts, status="filled")
+            o = Order(symbol, "sell" if pos.side > 0 else "buy", pos.qty, hit[0], pos.strategy_key, bar.ts,
+                      status="filled")
             st.touched.append(o)
             self._close(st, pos, bar, hit[1], hit[0], o)
 
@@ -91,21 +117,36 @@ class PaperBroker:
             st.note("order", f"entry skipped: already holding via {symbol_busy.strategy_key}", o.symbol)
             return False
         cost = self.costs[o.symbol]
-        px = bar.open * (1 + self._adverse(o.symbol, o.qty * bar.open, bar))
-        qty = o.qty
-        # the open can differ from the close the order was sized on: never spend more than the cash
-        max_qty = st.cash / (px * (1 + cost.fee))
-        if qty > max_qty:
-            qty = round_down(max_qty, self.lot_sizes.get(o.symbol))
-        if qty <= 0:
-            st.note("order", "entry skipped: no cash at fill", o.symbol)
-            return False
-        fee = qty * px * cost.fee
-        st.cash -= qty * px + fee
-        st.fills.append(FillEvent(o, o.symbol, "buy", bar.ts, qty, px, fee, o.reason,
-                                  (px / o.signal_price - 1) * 1e4 if o.signal_price else None))
+        side = 1 if o.side == "buy" else -1
+        if not st.margin:
+            if side < 0:
+                st.note("order", "entry skipped: a spot account cannot sell short", o.symbol)
+                return False
+            px = bar.open * (1 + self._adverse(o.symbol, o.qty * bar.open, bar))
+            qty = o.qty
+            # the open can differ from the close the order was sized on: never spend more than the cash
+            max_qty = st.cash / (px * (1 + cost.fee))
+            if qty > max_qty:
+                qty = round_down(max_qty, self.lot_sizes.get(o.symbol))
+            if qty <= 0:
+                st.note("order", "entry skipped: no cash at fill", o.symbol)
+                return False
+            fee = qty * px * cost.fee
+            st.cash -= qty * px + fee
+            slip = (px / o.signal_price - 1) * 1e4 if o.signal_price else None
+        else:
+            # a market order fills its planned size; the leverage limit was checked when it was sized
+            if st.cash <= 0:
+                st.note("order", "entry skipped: no balance left", o.symbol)
+                return False
+            px = bar.open * (1 + side * self._adverse(o.symbol, o.qty * bar.open, bar))
+            qty = o.qty
+            fee = qty * px * cost.fee * st.conv(o.symbol, bar.open)
+            st.cash -= fee
+            slip = side * (px / o.signal_price - 1) * 1e4 if o.signal_price else None
+        st.fills.append(FillEvent(o, o.symbol, o.side, bar.ts, qty, px, fee, o.reason, slip))
         st.positions[o.symbol] = Position(o.symbol, o.strategy_key, qty, px, bar.ts, o.stop, o.target, fee,
-                                          o.signal_id, order=o)
+                                          o.signal_id, side, order=o)
         return True
 
 

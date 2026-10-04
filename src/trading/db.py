@@ -96,6 +96,16 @@ def candle_range(exchange: str, symbol: str, timeframe: str) -> tuple[datetime |
     return row[0], row[1]
 
 
+def latest_candle(exchange: str, symbols: list[str], timeframe: str) -> datetime | None:
+    """Open time of the newest stored candle of any of the symbols."""
+    with pool().connection() as conn:
+        row = conn.execute(
+            "SELECT max(ts) FROM candles WHERE exchange = %s AND symbol = ANY(%s) AND timeframe = %s",
+            (exchange, symbols, timeframe),
+        ).fetchone()
+    return row[0]
+
+
 def history_exhausted(exchange: str, symbol: str, timeframe: str) -> bool:
     with pool().connection() as conn:
         row = conn.execute(
@@ -147,18 +157,20 @@ def candle_stats(exchange: str) -> list[tuple]:
 
 _UPSERT_INSTRUMENT = """
 INSERT INTO instruments (exchange, symbol, asset_class, base, quote, tick_size, lot_size,
-                         min_notional, fee_maker, fee_taker, active, updated_at)
+                         min_notional, fee_maker, fee_taker, active, financing_long, financing_short, updated_at)
 VALUES (%(exchange)s, %(symbol)s, %(asset_class)s, %(base)s, %(quote)s, %(tick_size)s,
-        %(lot_size)s, %(min_notional)s, %(fee_maker)s, %(fee_taker)s, %(active)s, now())
+        %(lot_size)s, %(min_notional)s, %(fee_maker)s, %(fee_taker)s, %(active)s,
+        %(financing_long)s, %(financing_short)s, now())
 ON CONFLICT (exchange, symbol) DO UPDATE SET
     tick_size = EXCLUDED.tick_size, lot_size = EXCLUDED.lot_size,
     min_notional = EXCLUDED.min_notional, fee_maker = EXCLUDED.fee_maker,
-    fee_taker = EXCLUDED.fee_taker, active = EXCLUDED.active, updated_at = now()
+    fee_taker = EXCLUDED.fee_taker, active = EXCLUDED.active,
+    financing_long = EXCLUDED.financing_long, financing_short = EXCLUDED.financing_short, updated_at = now()
 """
 
 
 def upsert_instruments(items: Iterable[dict]) -> int:
-    items = list(items)
+    items = [{"financing_long": None, "financing_short": None, **i} for i in items]
     with pool().connection() as conn, conn.cursor() as cur:
         cur.executemany(_UPSERT_INSTRUMENT, items)
     return len(items)

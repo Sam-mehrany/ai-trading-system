@@ -1,8 +1,10 @@
 """Advance sessions bar by bar: live paper trading on closed candles, or replay of stored history.
 
 Live (`trading paper run`), on every poll:
-  1. for each runnable session whose last processed bar is older than the newest closed bar,
-     sync that session's symbols from the exchange (once per symbol and timeframe per poll);
+  1. for each runnable session that may have a new closed bar, sync that session's symbols
+     from its market's data provider (once per symbol and timeframe per poll). A session is
+     due once the bar after its newest stored candle can have closed: bars need not start
+     on UTC multiples (forex days close at 17:00 New York);
   2. advance the session up to the newest bar every symbol has (a symbol still missing it
      gets `data_grace_minutes` to arrive; after that the session moves on without it);
   3. commit the step, reconcile the ledger, push alerts.
@@ -22,9 +24,10 @@ from dataclasses import dataclass, field
 import ccxt
 import pandas as pd
 
-from trading import db
+from trading import db, fx
 from trading.backtest.costs import CostModel
-from trading.config import PaperSettings, get_settings
+from trading.config import BacktestSettings, PaperSettings, get_settings
+from trading.data.provider import Provider
 from trading.live import alerts, reconcile, selection, store
 from trading.live.core import SessionCore
 from trading.live.decide import ShadowFn, VetoFn
@@ -34,6 +37,8 @@ from trading.live.store import SessionInfo
 log = logging.getLogger(__name__)
 
 DATA_GRACE = pd.Timedelta(minutes=10)
+LAG_ERROR_BARS = 3          # a symbol this many bars behind is an error (alerted), fewer is a data note
+CLOSED_BACKOFF = pd.Timedelta(minutes=15)
 
 
 @dataclass
@@ -73,15 +78,31 @@ def load_frames(exchange: str, symbols: list[str], timeframe: str, start: pd.Tim
     return frames
 
 
+def session_costs(sess: SessionInfo) -> BacktestSettings:
+    """Cost settings of the session's market (its `costs:` overrides), as validation used them."""
+    s = get_settings()
+    try:
+        return s.costs_for(s.market_for_exchange(sess.exchange))
+    except KeyError:
+        return s.backtest
+
+
 def build_core(sess: SessionInfo, frames: dict[str, pd.DataFrame], veto: VetoFn | None,
                shadow: ShadowFn | None = None) -> SessionCore:
-    bt = get_settings().backtest
+    bt = session_costs(sess)
     meta = {sym: db.instrument(sess.exchange, sym) or {} for sym in frames}
     costs = {sym: CostModel.from_instrument(m, bt) for sym, m in meta.items()}
     lots = {sym: float(m["lot_size"]) if m.get("lot_size") else None for sym, m in meta.items()}
     min_notional = {sym: float(m["min_notional"]) if m.get("min_notional") else None for sym, m in meta.items()}
     return SessionCore(sess.timeframe, sess.cfg, selection.build_runs(sess.specs), frames, costs, lots,
-                       min_notional, veto, shadow)
+                       min_notional, veto, shadow, sess.allow_short)
+
+
+def asset_class(sess: SessionInfo) -> str:
+    try:
+        return get_settings().market_for_exchange(sess.exchange).asset_class
+    except KeyError:
+        return "crypto"
 
 
 def make_veto(sess: SessionInfo) -> VetoFn | None:
@@ -89,7 +110,7 @@ def make_veto(sess: SessionInfo) -> VetoFn | None:
         return None
     from trading.live.veto import LLMReviewer
 
-    return LLMReviewer(sess.timeframe)
+    return LLMReviewer(sess.timeframe, asset_class=asset_class(sess))
 
 
 def make_shadow(sess: SessionInfo) -> ShadowFn | None:
@@ -97,7 +118,7 @@ def make_shadow(sess: SessionInfo) -> ShadowFn | None:
         return None
     from trading.live.shadow import LLMSelector
 
-    return LLMSelector(sess.timeframe)
+    return LLMSelector(sess.timeframe, asset_class=asset_class(sess))
 
 
 def horizon(frames: dict[str, pd.DataFrame], now: pd.Timestamp, step: pd.Timedelta,
@@ -116,7 +137,7 @@ def _report(st: SessionState, rep: StepReport, bars: int) -> None:
     """Copy what the step produced before saving clears it."""
     rep.bars = bars
     rep.last_bar = st.last_bar_ts
-    rep.opened = [f for f in st.fills if f.side == "buy"]
+    rep.opened = [f for f in st.fills if f.reason == "entry"]
     rep.closed = list(st.closed)
     rep.events = [j for j in st.journal if j[0] in ("risk", "error")]
     rep.decisions = Counter(d.decision for d in st.decisions)
@@ -149,8 +170,10 @@ def advance(session_id: int, now: pd.Timestamp | None = None, veto: VetoFn | Non
         bars = core.bar_times(st.last_bar_ts, until)
         if lagging:
             st.clock = until
-            st.note("error", f"no {sess.timeframe} candle at {until} for {', '.join(lagging)}; "
-                             f"continuing without them", data={"lagging": lagging})
+            behind = max((until - frames[sym].index[-1]) / step for sym in lagging)
+            st.note("error" if behind >= LAG_ERROR_BARS else "data",
+                    f"no {sess.timeframe} candle at {until} for {', '.join(lagging)}; continuing without them",
+                    data={"lagging": lagging})
         for ts in bars:
             core.process(st, day, ts)
         _report(st, rep, len(bars))
@@ -172,31 +195,56 @@ def _evaluate_outcomes(session_id: int) -> None:
         log.exception("outcome evaluation failed for session %s", session_id)
 
 
-def sync(exchange: ccxt.Exchange, timeframe: str, symbols: list[str]) -> None:
+def sync(source: Provider, timeframe: str, symbols: list[str]) -> None:
     from trading.data.ingest import sync_symbol
 
     days = get_settings().data.backfill_days
     for sym in symbols:
         try:
-            sync_symbol(exchange, sym, timeframe, days)
+            sync_symbol(source, sym, timeframe, days)
         except Exception:
             log.exception("sync failed for %s %s", sym, timeframe)
+
+
+class Providers:
+    """One data provider per market, created on first use; a market whose provider fails is retried later."""
+
+    def __init__(self):
+        self.made: dict[str, Provider] = {}
+
+    def get(self, exchange: str) -> Provider:
+        if exchange not in self.made:
+            from trading.data.provider import make_provider
+
+            self.made[exchange] = make_provider(get_settings().market_for_exchange(exchange))
+        return self.made[exchange]
+
+
+def _newest(sess: SessionInfo) -> pd.Timestamp | None:
+    newest = db.latest_candle(sess.exchange, sess.symbols, sess.timeframe)
+    return None if newest is None else pd.Timestamp(newest).tz_convert("UTC")
+
+
+def is_due(sess: SessionInfo, newest: pd.Timestamp | None, now: pd.Timestamp) -> bool:
+    """A stored bar is waiting, or the bar after the newest stored one can have closed."""
+    if sess.last_bar_ts is None or newest is None:
+        return True
+    return newest > sess.last_bar_ts or now >= newest + 2 * bar_delta(sess.timeframe)
 
 
 def run(session_ids: list[int] | None = None, once: bool = False, poll_seconds: int | None = None,
         do_sync: bool = True) -> None:
     """The live paper-trading loop. Ctrl+C stops it; a restart resumes from the stored state."""
-    from trading.data.exchange import make_exchange
-
     s = get_settings()
-    exchange = make_exchange(s.market.exchange) if do_sync else None
+    providers = Providers() if do_sync else None
     poll = poll_seconds or s.data.poll_seconds
-    failing: set[int | None] = set()     # alert once per error streak (None = the cycle itself), not every poll
+    failing: set = set()       # alert once per error streak (None = the cycle itself), not every poll
+    quiet: dict[int, pd.Timestamp] = {}
     watching: list[int] | None = None
     log.info("Paper runner started (poll %ss). Ctrl+C to stop.", poll)
     while True:
         try:
-            ids = _cycle(session_ids, exchange, once, failing)
+            ids = _cycle(session_ids, providers, once, failing, quiet)
             failing.discard(None)
             if ids != watching:       # new sessions are picked up on the next poll, no restart needed
                 log.info(f"Running paper sessions {ids}." if ids else
@@ -213,10 +261,11 @@ def run(session_ids: list[int] | None = None, once: bool = False, poll_seconds: 
         time.sleep(poll)
 
 
-def _cycle(session_ids: list[int] | None, exchange: ccxt.Exchange | None, once: bool,
-           failing: set[int | None]) -> list[int]:
+def _cycle(session_ids: list[int] | None, providers: Providers | None, once: bool, failing: set,
+           quiet: dict[int, pd.Timestamp] | None = None) -> list[int]:
     """One poll over the runnable sessions; returns their ids."""
     now = pd.Timestamp.now(tz="UTC")
+    quiet = {} if quiet is None else quiet
     ids = store.runnable("paper")
     if session_ids:
         skipped = sorted(set(session_ids) - set(ids))
@@ -226,13 +275,24 @@ def _cycle(session_ids: list[int] | None, exchange: ccxt.Exchange | None, once: 
     due = []
     for sid in ids:
         sess = store.info(sid)
-        if sess.last_bar_ts is None or sess.last_bar_ts < last_closed_bar(sess.timeframe, now):
+        if now < quiet.get(sid, now):
+            continue
+        if sess.last_bar_ts is None or is_due(sess, _newest(sess), now):
             due.append(sess)
     if once and not due:
         log.info("%s: no new closed bar yet.", f"{len(ids)} session(s)" if ids else "No runnable sessions")
-    if exchange is not None:
-        for tf, syms in _symbols_by_timeframe(due).items():
-            sync(exchange, tf, syms)
+    if providers is not None:
+        for (ex, tf), syms in _symbols_by_market(due).items():
+            try:
+                source = providers.get(ex)
+            except Exception as e:
+                log.exception("no data provider for %s", ex)
+                if ("provider", ex) not in failing:
+                    alerts.send(f"Paper runner: cannot reach {ex}: {str(e)[:300]}")
+                    failing.add(("provider", ex))
+                continue
+            failing.discard(("provider", ex))
+            sync(source, tf, syms)
     for sess in due:
         try:
             rep = advance(sess.id)
@@ -245,7 +305,12 @@ def _cycle(session_ids: list[int] | None, exchange: ccxt.Exchange | None, once: 
         failing.discard(sess.id)
         if rep.waiting:
             log.info("session %s: %s", sess.id, rep.waiting)
+            newest = _newest(sess)
+            if rep.waiting == "no new bar" and newest is not None and \
+                    now >= newest + 3 * bar_delta(sess.timeframe):
+                quiet[sess.id] = now + CLOSED_BACKOFF     # market closed (weekend, holiday): ask less often
             continue
+        quiet.pop(sess.id, None)
         log.info("session %s: %d bar(s) to %s, equity %.2f, %s", sess.id, rep.bars, rep.last_bar,
                  rep.equity or float("nan"), dict(rep.decisions) or "no signals")
         for msg in alerts.messages(sess, rep):
@@ -253,11 +318,11 @@ def _cycle(session_ids: list[int] | None, exchange: ccxt.Exchange | None, once: 
     return ids
 
 
-def _symbols_by_timeframe(sessions: list[SessionInfo]) -> dict[str, list[str]]:
-    out: dict[str, set[str]] = {}
+def _symbols_by_market(sessions: list[SessionInfo]) -> dict[tuple[str, str], list[str]]:
+    out: dict[tuple[str, str], set[str]] = {}
     for sess in sessions:
-        out.setdefault(sess.timeframe, set()).update(sess.symbols)
-    return {tf: sorted(syms) for tf, syms in out.items()}
+        out.setdefault((sess.exchange, sess.timeframe), set()).update(sess.symbols)
+    return {k: sorted(syms) for k, syms in out.items()}
 
 
 # ---------------------------------------------------------------- start / replay
@@ -266,22 +331,37 @@ def start_session(timeframe: str, budget: float, keys: list[str] | None = None, 
                   symbols: list[str] | None = None, name: str | None = None, overrides: dict | None = None,
                   mode: str = "paper", start_after: pd.Timestamp | None = None,
                   ) -> tuple[int, list[selection.StrategySpec], list[str]]:
+    """A new session on the active market, with that market's account type and paper overrides."""
     s = get_settings()
-    ex = s.market.exchange
+    market = s.market
+    ex = market.exchange
     unknown = set(overrides or {}) - set(PaperSettings.model_fields)
     if unknown:
         raise ValueError(f"Unknown paper settings: {sorted(unknown)}")
-    cfg = PaperSettings.model_validate({**s.paper.model_dump(), **(overrides or {})})
-    specs, notes = selection.select(ex, timeframe, keys, allow_unvalidated, cfg.default_stop_atr)
+    cfg = PaperSettings.model_validate({**s.paper_for(market).model_dump(), **(overrides or {})})
+    specs, notes = selection.select(ex, timeframe, keys, allow_unvalidated, cfg.default_stop_atr,
+                                    market.allow_short)
     if not specs:
         raise ValueError(f"No strategy passed validation on {ex} {timeframe}. Run `trading validate -t {timeframe}`, "
                          f"or name strategies with --strategy and add --allow-unvalidated.")
     symbols = symbols or db.active_symbols(ex)
     if not symbols:
         raise ValueError("No watchlist: run `trading watchlist` and `trading backfill` first.")
+    account_ccy = market.quote if market.account == "margin" else None
+    if account_ccy:
+        crosses = [sym for sym in symbols if not fx.supported(sym, account_ccy)]
+        if crosses:
+            raise ValueError(f"{', '.join(crosses)}: neither side is the account currency {account_ccy}; "
+                             f"crosses are not supported yet")
     if mode == "paper" and start_after is None:
-        start_after = last_closed_bar(timeframe)       # trade from the next close on, never on old bars
-    sid = store.create(mode, ex, timeframe, budget, cfg, specs, symbols, name, start_after)
+        # trade bars that close from now on, never old ones: after the newest stored candle when that is the
+        # last closed bar, else after now - one bar (bars need not start on UTC multiples)
+        now, step = pd.Timestamp.now(tz="UTC"), bar_delta(timeframe)
+        newest = db.latest_candle(ex, symbols, timeframe)
+        newest = None if newest is None else pd.Timestamp(newest).tz_convert("UTC")
+        start_after = newest if newest is not None and now < newest + 2 * step else now - step
+    sid = store.create(mode, ex, timeframe, budget, cfg, specs, symbols, name, start_after, market.account,
+                       account_ccy)
     return sid, specs, notes
 
 

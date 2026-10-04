@@ -104,6 +104,9 @@ LABELS = {
     "target": "Target", "exit_reason": "Exit", "decision": "Decision", "decision_reason": "Reason",
     "regime": "Regime", "entry": "Entry", "kind": "Kind", "message": "Message", "oos_trades": "OOS trades",
     "run_id": "Run", "failed_checks": "Failed checks", "cash": "Cash", "exposure": "Exposure",
+    "side": "Side", "exchange": "Market", "account": "Account",
+    "financing": st.column_config.NumberColumn("Financing", format="%.2f",
+                                               help="Overnight financing (forex swaps) earned (+) or paid (-)"),
     "ts": st.column_config.DatetimeColumn("Bar", format=DATETIME),
     "ret": st.column_config.NumberColumn("Return", format="percent"),
     "equity": st.column_config.NumberColumn("Equity", format="%.2f"),
@@ -153,7 +156,8 @@ def session_view(row: pd.Series) -> None:
     color, icon = STATUS.get(row["status"], ("gray", None))
     st.subheader(f"Session {row['id']}" + (f" · {row['name']}" if row["name"] else ""))
     st.badge(row["status"], icon=icon, color=color)
-    st.caption(f"{row['mode']} · {row['timeframe']} · budget {row['budget']:,.0f} · started "
+    st.caption(f"{row['mode']} · {row['exchange']} {row['account']} · {row['timeframe']} · budget "
+               f"{row['budget']:,.0f} · started "
                f"{row['started_at']:%Y-%m-%d %H:%M} UTC · last bar "
                + (f"{row['last_bar_ts']:%Y-%m-%d %H:%M} UTC" if pd.notna(row["last_bar_ts"]) else "-")
                + (f" · {row['stop_reason']}" if row["stop_reason"] else "")
@@ -233,7 +237,7 @@ def sessions_page() -> None:
         st.info("No sessions yet. Create one with `trading paper start -t 4h`, or try "
                 "`trading paper replay -t 4h --from 2025-06-01`.")
         return
-    labels = {int(r.id): f"#{r.id} {r.name or r.mode} ({r.timeframe})" for r in df.itertuples()}
+    labels = {int(r.id): f"#{r.id} {r.name or r.mode} ({r.exchange} {r.timeframe})" for r in df.itertuples()}
     chosen = st.sidebar.selectbox("Session", list(labels), format_func=labels.get)
     with st.expander(f"All sessions ({len(df)})", expanded=False):
         table(df)
@@ -241,12 +245,15 @@ def sessions_page() -> None:
 
 
 def validation_page() -> None:
-    ex = get_settings().market.exchange
+    s = get_settings()
+    names = list(s.markets)
+    name = st.sidebar.radio("Market", names, index=names.index(s.active_market)) if len(names) > 1 else names[0]
+    ex = s.markets[name].exchange
     df = _verdicts(ex)
     st.subheader(f"Latest validation verdicts · {ex}")
     st.caption("A new paper session trades only the strategies marked passed for its timeframe.")
     if not len(df):
-        st.info("No validation results yet: run `trading validate -t 4h`.")
+        st.info(f"No validation results yet: run `trading --market {name} validate -t 4h`.")
         return
     for tf, part in df.groupby("timeframe", sort=False):
         st.markdown(f"**{tf}** · {int(part['passed'].sum())} of {len(part)} passed")

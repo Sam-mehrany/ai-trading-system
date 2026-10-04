@@ -14,11 +14,13 @@ dependencies = [
     "httpx>=0.27",
     "typer>=0.12",
     "rich>=13.7",
+    "tzdata; sys_platform == 'win32'",   # zoneinfo has no time zone database of its own on Windows (MT5 clock)
 ]
 
 [project.optional-dependencies]
 dev = ["pytest>=8.0"]
 ui = ["streamlit>=1.46"]          # `trading dashboard`
+mt5 = ["MetaTrader5>=5.0.45; sys_platform == 'win32'"]   # forex data from a MetaTrader 5 terminal
 
 [project.scripts]
 trading = "trading.cli:app"

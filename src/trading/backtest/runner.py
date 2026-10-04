@@ -23,17 +23,35 @@ def bars_per_year(timeframe: str) -> float:
     return 365 * 86400 / ccxt.Exchange.parse_timeframe(timeframe)
 
 
-def load_symbol_data(timeframe: str, symbols: list[str] | None = None) -> list[SymbolData]:
+PIT_MIN_BARS = 30      # point-in-time: short-lived and delisted coins count too, that is the point
+
+
+def load_symbol_data(timeframe: str, symbols: list[str] | None = None,
+                     membership: dict[str, set[str]] | None = None) -> list[SymbolData]:
+    """Candles and costs per symbol of the active market.
+
+    membership (data/universe.py): validate on every coin that was in the universe at the
+    time, with entries allowed only during its member months; else today's watchlist.
+    """
+    from trading.data.universe import member_mask, universe_symbols
+
     s = get_settings()
-    ex = s.market.exchange
+    market = s.market
+    ex, costs = market.exchange, s.costs_for(market)
+    if symbols is None:
+        symbols = universe_symbols(membership) if membership else db.active_symbols(ex)
+    min_bars = PIT_MIN_BARS if membership else s.validation.min_bars
     out = []
-    for sym in symbols or db.active_symbols(ex):
+    for sym in symbols:
         df = db.load_candles(ex, sym, timeframe)
-        if len(df) < s.validation.min_bars:
+        if len(df) < min_bars:
             log.info("skip %s %s: only %d bars", sym, timeframe, len(df))
             continue
-        cost = CostModel.from_instrument(db.instrument(ex, sym), s.backtest)
-        out.append(SymbolData(sym, Market.from_df(df), cost, df))
+        member = member_mask(membership, sym, pd.DatetimeIndex(df.index)) if membership else None
+        if member is not None and not member.any():
+            continue
+        cost = CostModel.from_instrument(db.instrument(ex, sym), costs)
+        out.append(SymbolData(sym, Market.from_df(df), cost, df, member))
     return out
 
 
@@ -55,9 +73,21 @@ def resolve_strategies(keys: list[str] | None, include_ports: bool) -> dict[str,
 
 
 def validate(timeframe: str, strategy_keys: list[str] | None = None,
-             symbols: list[str] | None = None, save: bool = True, include_ports: bool = False):
+             symbols: list[str] | None = None, save: bool = True, include_ports: bool = False,
+             universe: str = "current"):
+    """universe: "current" (today's watchlist) or "pit" (point-in-time membership, no survivorship bias)."""
     s = get_settings()
-    data = load_symbol_data(timeframe, symbols)
+    market = s.market
+    membership = None
+    if universe == "pit":
+        from trading.data.universe import load_membership
+
+        membership = load_membership(market.exchange)
+        if not membership:
+            raise RuntimeError(f"No point-in-time universe for {market.exchange}: run `trading universe build`")
+    elif universe != "current":
+        raise ValueError(f"universe must be 'current' or 'pit', not {universe!r}")
+    data = load_symbol_data(timeframe, symbols, membership)
     if not data:
         raise RuntimeError(f"No symbols with >= {s.validation.min_bars} bars on {timeframe}")
     start = min(d.market.index[0] for d in data)
@@ -67,12 +97,13 @@ def validate(timeframe: str, strategy_keys: list[str] | None = None,
              start.date(), end.date(), timeline.dev_end.date())
 
     chosen = resolve_strategies(strategy_keys, include_ports)
+    stop_atr = s.paper_for(market).default_stop_atr
     reports = []
     for key, (cls, _) in chosen.items():
         t0 = time.perf_counter()
         try:
-            v = StrategyValidator(cls, data, timeline, s.backtest, s.validation, bars_per_year(timeframe),
-                                  stop_atr=s.paper.default_stop_atr)
+            v = StrategyValidator(cls, data, timeline, s.costs_for(market), s.validation, bars_per_year(timeframe),
+                                  stop_atr=stop_atr, allow_short=market.allow_short)
             reports.append(v.run())
         except Exception:
             # a generated port may still break on some symbol's data; don't lose the whole run
@@ -85,11 +116,12 @@ def validate(timeframe: str, strategy_keys: list[str] | None = None,
     if save:
         ports = {r.key: chosen[r.key][1] or ensure_builtin_port(chosen[r.key][0]) for r in reports}
         config = {
-            "backtest": s.backtest.model_dump(), "validation": s.validation.model_dump(),
-            # the protective stop the strategies were tested with; sessions must use the same one
-            "risk": {"default_stop_atr": s.paper.default_stop_atr},
+            "backtest": s.costs_for(market).model_dump(), "validation": s.validation.model_dump(),
+            # how the strategies were traded in the test; sessions must trade them the same way
+            "risk": {"default_stop_atr": stop_atr, "allow_short": market.allow_short},
+            "universe": universe,
             "timeline": {"start": str(timeline.start), "dev_end": str(timeline.dev_end), "end": str(timeline.end),
                          "windows": [[str(a), str(b)] for a, b in timeline.windows]},
         }
-        run_id = save_run(s.market.exchange, timeframe, [d.symbol for d in data], config, reports, ports)
+        run_id = save_run(market.exchange, timeframe, [d.symbol for d in data], config, reports, ports)
     return run_id, timeline, reports

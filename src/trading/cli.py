@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Literal
 
@@ -20,14 +21,48 @@ console = Console()
 
 
 @app.callback()
-def _main() -> None:
+def _main(
+    market: str = typer.Option(None, "--market", "-m",
+                               help="Market from settings.yaml `markets:`, e.g. forex (default: active_market)"),
+) -> None:
+    if market:
+        os.environ["TRADING_MARKET"] = market        # every get_settings() in this process sees it
+        get_settings.cache_clear()
+    try:
+        get_settings()
+    except ValueError as e:      # pydantic's ValidationError is one
+        msg = "; ".join(err["msg"] for err in e.errors()) if hasattr(e, "errors") else str(e)
+        console.print(f"[red]config/settings.yaml: {msg}[/]")
+        raise typer.Exit(1) from None
     setup_logging()
+
+
+def _market_check(s) -> list[tuple[str, bool, str]]:
+    """Reach the active market's data provider; for MetaTrader 5 also compare the broker clock with settings."""
+    from trading.data.provider import make_provider
+
+    m = s.market
+    name = f"Market data ({s.active_market}: {m.exchange})"
+    try:
+        src = make_provider(m)
+        probe = f"BTC/{m.quote}" if m.asset_class == "crypto" else (m.watchlist or ["EUR/USD"])[0]
+        out = [(name, True, f"{probe} = {src.last_price(probe):.6g}")]
+    except Exception as e:
+        return [(name, False, str(e)[:200])]
+    if m.exchange == "mt5":
+        have, want = src.server_offset_hours(probe), src.configured_offset_hours()
+        if have is None:
+            out.append(("MT5 server clock", True, "no recent tick (market closed?): cannot check now"))
+        else:
+            ok = abs(have - want) < 0.5
+            out.append(("MT5 server clock", ok, f"broker clock is UTC{have:+g}, settings give UTC{want:+g}"
+                        + ("" if ok else f" ({m.mt5.server_time}): fix markets.{s.active_market}.mt5.server_time")))
+    return out
 
 
 @app.command()
 def doctor() -> None:
-    """Check database, exchange and local LLM connectivity."""
-    from trading.data.exchange import make_exchange
+    """Check database, market data and local LLM connectivity (`trading -m forex doctor` for forex)."""
     from trading.llm.client import LLMClient
 
     s = get_settings()
@@ -41,12 +76,7 @@ def doctor() -> None:
     except Exception as e:
         checks.append(("Database", False, str(e).splitlines()[0]))
 
-    try:
-        ex = make_exchange(s.market.exchange)
-        t = ex.fetch_ticker(f"BTC/{s.market.quote}")
-        checks.append((f"Exchange ({ex.id})", True, f"BTC/{s.market.quote} last = {t['last']}"))
-    except Exception as e:
-        checks.append((f"Exchange ({s.market.exchange})", False, str(e)[:200]))
+    checks += _market_check(s)
 
     try:
         llm = LLMClient()
@@ -166,11 +196,12 @@ def backtest(
         console.print(f"Not enough data for {symbol} {timeframe}.")
         raise typer.Exit(1)
     d = data[0]
-    bt, stop_atr = get_settings().backtest, get_settings().paper.default_stop_atr
+    s = get_settings()
+    bt, stop_atr, shorts = s.costs_for(s.market), s.paper_for(s.market).default_stop_atr, s.market.allow_short
     table = Table("Strategy", "Trades", "Win", "Avg net bps", "Avg cost bps", "PF", "Return", "CAGR",
                   "Sharpe", "Max DD", "Exposure")
     for strat in (get_strategy(strategy)(**params), get_strategy("buy_hold")()):
-        res = simulate(d.market, trade_signals(strat, d.df, stop_atr), d.cost, capital=bt.capital)
+        res = simulate(d.market, trade_signals(strat, d.df, stop_atr, shorts), d.cost, capital=bt.capital)
         tm = trade_metrics(res.trades)
         rets = pd.Series(res.equity).pct_change().fillna(res.equity[0] / bt.capital - 1)
         em = equity_metrics(rets, bars_per_year(timeframe))
@@ -180,7 +211,8 @@ def backtest(
                       _fmt(em.get("max_drawdown"), "pct"), _fmt(em.get("exposure"), "pct"))
     console.print(f"{symbol} {timeframe}  {d.market.index[0]:%Y-%m-%d} -> {d.market.index[-1]:%Y-%m-%d}  "
                   f"fee {d.cost.fee * 1e4:.1f} bps, half-spread {d.cost.half_spread * 1e4:.2f} bps, "
-                  f"protective stop {stop_atr:g} x ATR where the strategy sets none")
+                  f"protective stop {stop_atr:g} x ATR where the strategy sets none"
+                  + (", long and short" if shorts else ""))
     console.print(table)
     console.print("[yellow]In-sample result on all history: use `trading validate` to judge a strategy.[/]")
 
@@ -191,11 +223,17 @@ def validate(
     strategy: list[str] = typer.Option(None, "--strategy", "-s", help="Repeatable; default: all"),
     save: bool = typer.Option(True, help="Store run, backtests, trades and verdicts in the DB"),
     ports: bool = typer.Option(False, "--ports", help="Include all translated ports that passed their checks"),
+    universe: str = typer.Option("current", "--universe",
+                                 help="current: today's watchlist; pit: each month's top coins incl. delisted ones "
+                                      "(no survivorship bias; needs `trading universe build`)"),
 ) -> None:
     """Walk-forward + holdout validation of strategies across the watchlist."""
     from trading.backtest.runner import validate as run
 
-    run_id, tl, reports = run(timeframe, strategy or None, save=save, include_ports=ports)
+    try:
+        run_id, tl, reports = run(timeframe, strategy or None, save=save, include_ports=ports, universe=universe)
+    except (RuntimeError, ValueError) as e:
+        raise _fail(e) from None
     table = Table("Strategy", "OOS trades", "Win", "Net bps", "Cost bps", "PF", "Cost share", "CAGR",
                   "Sharpe", "Max DD", "Win windows", "DSR", "Holdout PF", "Holdout ret", "Verdict",
                   title=f"Walk-forward OOS {tl.windows[0][0]:%Y-%m-%d} -> {tl.dev_end:%Y-%m-%d}, "
@@ -214,6 +252,57 @@ def validate(
     console.print(table)
     if run_id:
         console.print(f"Saved as validation run {run_id}.")
+
+
+# ---------------------------------------------------------------- point-in-time universe
+
+universe_app = typer.Typer(no_args_is_help=True,
+                           help="Point-in-time crypto universe from Binance's public archive (delisted coins too).")
+app.add_typer(universe_app, name="universe")
+
+
+@universe_app.command("build")
+def universe_build(
+    since: str = typer.Option("2018-01", help="First month (YYYY-MM) to rank and import"),
+    top: int = typer.Option(None, "--top", help="Universe size per month (default: watchlist_size)"),
+    timeframe: list[str] = typer.Option(None, "--timeframe", "-t", help="Candles to import (default: data timeframes)"),
+    workers: int = typer.Option(8, help="Parallel downloads"),
+) -> None:
+    """Rank every USDT pair Binance ever listed by the previous month's volume; import the members' candles."""
+    from trading.data import universe
+
+    s = get_settings()
+    m = s.market
+    if m.exchange != "binance":
+        raise _fail(ValueError(f"the archive covers Binance spot only; the active market uses {m.exchange}"))
+    _require_schema()
+    try:
+        res = universe.build(m.exchange, m.quote, top or m.watchlist_size, since, m.exclude,
+                             timeframe or s.data.timeframes, max_workers=workers)
+    except Exception as e:  # noqa: BLE001 - network and archive errors: say what failed, keep the cache
+        raise _fail(e) from None
+    console.print(f"{res['months_ranked']} months ranked; {res['members']} symbols were ever in the top "
+                  f"{top or m.watchlist_size} ({res['symbols_listed']} listed); {res['candles_stored']} candles stored.")
+    if res["import_failed"]:
+        console.print(f"[yellow]Candle import failed for {', '.join(res['import_failed'])}: rerun to retry.[/]")
+    console.print("Validate on it with: [bold]trading validate -t 1d --universe pit[/]")
+
+
+@universe_app.command("show")
+def universe_show(month: str = typer.Argument(None, help="YYYY-MM; default: the last 3 months")) -> None:
+    """Which symbols were in the universe, month by month."""
+    from trading.data.universe import load_membership
+
+    membership = load_membership(get_settings().market.exchange)
+    if not membership:
+        console.print("No universe stored: run `trading universe build`.")
+        raise typer.Exit(1)
+    months = [month] if month else sorted(membership)[-3:]
+    for mo in months:
+        syms = sorted(membership.get(mo, ()))
+        console.print(f"[bold]{mo}[/] ({len(syms)}): {', '.join(syms) or '-'}")
+    ever = sorted(set().union(*membership.values()))
+    console.print(f"[dim]{len(membership)} months, {len(ever)} symbols ever included.[/]")
 
 
 # ---------------------------------------------------------------- harvesting
@@ -444,6 +533,7 @@ def _print_summary(session_id: int) -> None:
     sess = store.info(session_id)
     s = report.summary(session_id, sess.budget)
     console.print(f"[bold]Session {sess.id}[/] {sess.name or ''}  {sess.mode} {sess.exchange} {sess.timeframe}  "
+                  f"{sess.account}{' ' + sess.account_ccy if sess.account_ccy else ''}  "
                   f"status [bold]{sess.status}[/]  last bar {sess.last_bar_ts}")
     table = Table("Equity", "Return", "Max DD", "Open", "Open P&L", "Closed", "Win", "PF", "Avg net bps", "Fees",
                   "Entry slip bps")
@@ -456,17 +546,19 @@ def _print_summary(session_id: int) -> None:
     console.print("Decisions: " + (", ".join(f"{k} {v}" for k, v in s["decisions"].items()) or "none yet"))
     pos = report.positions(session_id)
     if len(pos):
-        t = Table("Symbol", "Strategy", "Qty", "Entry", "Last", "Stop", "Target", "Unrealized", title="Open positions")
+        t = Table("Symbol", "Side", "Strategy", "Qty", "Entry", "Last", "Stop", "Target", "Unrealized",
+                  title="Open positions")
         for r in pos.itertuples():
-            t.add_row(r.symbol, r.strategy_key, f"{r.qty:.6g}", _px(r.avg_price), _px(r.last_price), _px(r.stop),
-                      _px(r.target), _fmt(r.unrealized))
+            t.add_row(r.symbol, r.side, r.strategy_key, f"{r.qty:.6g}", _px(r.avg_price), _px(r.last_price),
+                      _px(r.stop), _px(r.target), _fmt(r.unrealized))
         console.print(t)
 
 
 @paper_app.command("start")
 def paper_start(
     timeframe: str = typer.Option("4h", "--timeframe", "-t"),
-    budget: float = typer.Option(10_000, "--budget", "-b", help="Starting cash in the quote currency"),
+    budget: float = typer.Option(10_000, "--budget", "-b",
+                                 help="Starting cash in the quote currency (forex: the account currency)"),
     strategy: list[str] = typer.Option(None, "--strategy", "-s", help="Repeatable; default: all that passed"),
     allow_unvalidated: bool = typer.Option(False, help="Let named strategies trade although they failed validation"),
     symbol: list[str] = typer.Option(None, "--symbol", help="Repeatable; default: the active watchlist"),
@@ -485,8 +577,9 @@ def paper_start(
         raise _fail(e) from None
     _print_specs(specs, notes)
     sess = info(sid)
-    console.print(f"Session [bold]{sid}[/] created: {len(sess.symbols)} symbols, budget {budget:.2f}, "
-                  f"trading bars that close after {sess.last_bar_ts}.")
+    account = f"{sess.account} account" + (f" in {sess.account_ccy}, long and short" if sess.allow_short else "")
+    console.print(f"Session [bold]{sid}[/] created on {sess.exchange} ({account}): {len(sess.symbols)} symbols, "
+                  f"budget {budget:.2f}, trading bars that close after {sess.last_bar_ts}.")
     console.print("Start the loop with: [bold]trading paper run[/]")
 
 
@@ -550,10 +643,12 @@ def paper_status(session_id: int = typer.Argument(None, help="Details of one ses
         _print_summary(session_id)
         return
     df = report.sessions()
-    table = Table("ID", "Name", "Mode", "TF", "Status", "Budget", "Equity", "Return", "Trades", "Open", "Last bar")
+    table = Table("ID", "Name", "Mode", "Market", "TF", "Status", "Budget", "Equity", "Return", "Trades", "Open",
+                  "Last bar")
     for r in df.itertuples():
         status = {"active": "[green]active[/]", "killed": "[red]killed[/]"}.get(r.status, r.status)
-        table.add_row(str(r.id), r.name or "", r.mode, r.timeframe, status, f"{r.budget:.0f}", f"{r.equity:.2f}",
+        table.add_row(str(r.id), r.name or "", r.mode, r.exchange, r.timeframe, status, f"{r.budget:.0f}",
+                      f"{r.equity:.2f}",
                       _fmt(r.ret, "pct"), str(r.trades), str(r.open_positions),
                       f"{r.last_bar_ts:%Y-%m-%d %H:%M}" if pd.notna(r.last_bar_ts) else "-")
     console.print(table)

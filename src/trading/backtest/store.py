@@ -98,8 +98,8 @@ def _save_backtest(conn, run_id: int, port_id: int, exchange: str, timeframe: st
         with conn.cursor() as cur:
             cur.executemany(
                 """INSERT INTO backtest_trades (backtest_id, entry_ts, exit_ts, entry_price, exit_price,
-                       gross_ret, net_ret, cost_ret, bars, exit_reason)
-                   VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+                       gross_ret, net_ret, cost_ret, bars, exit_reason, side)
+                   VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
                 [(bt_id, idx[t.entry_i], idx[t.exit_i], t.entry_price, t.exit_price,
-                  t.gross_ret, t.net_ret, t.cost_ret, t.bars, t.exit_reason) for t in r.trades],
+                  t.gross_ret, t.net_ret, t.cost_ret, t.bars, t.exit_reason, t.side) for t in r.trades],
             )

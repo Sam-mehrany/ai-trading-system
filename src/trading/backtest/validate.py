@@ -40,6 +40,17 @@ class SymbolData:
     market: Market
     cost: CostModel
     df: pd.DataFrame
+    member: np.ndarray | None = None    # point-in-time universe: entries only where True (data/universe.py)
+
+
+def _masked(s: Signals, member: np.ndarray | None) -> Signals:
+    """No new entries while the symbol was not in the universe; open trades still run their course."""
+    if member is None:
+        return s
+    s.entry = s.entry & member
+    if s.short_entry is not None:
+        s.short_entry = s.short_entry & member
+    return s
 
 
 @dataclass
@@ -92,14 +103,16 @@ def _key(params: dict) -> tuple:
 class StrategyValidator:
     def __init__(self, cls: type[Strategy], data: list[SymbolData], timeline: Timeline,
                  bt: BacktestSettings, cfg: ValidationSettings, bars_per_year: float,
-                 stop_atr: float | None = None):
+                 stop_atr: float | None = None, allow_short: bool = False):
         self.cls, self.data, self.tl = cls, data, timeline
         self.bt, self.cfg, self.bars_per_year = bt, cfg, bars_per_year
         self.param_sets = cls.param_sets()
         # signals are causal, so computing them once on full history and slicing is lookahead-free;
-        # stop_atr adds the protective stop paper sessions use (backtest/stops.py)
+        # stop_atr adds the protective stop paper sessions use (backtest/stops.py); allow_short adds
+        # the strategy's mirrored short side (margin markets such as forex)
         self._signals: dict[tuple, dict[str, Signals]] = {
-            _key(p): {d.symbol: trade_signals(cls(**p), d.df, stop_atr) for d in data}
+            _key(p): {d.symbol: _masked(trade_signals(cls(**p), d.df, stop_atr, allow_short), d.member)
+                      for d in data}
             for p in self.param_sets
         }
 

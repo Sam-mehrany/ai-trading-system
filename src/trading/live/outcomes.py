@@ -18,10 +18,9 @@ from trading import db
 from trading.backtest.costs import CostModel
 from trading.backtest.engine import Market, Signals, simulate
 from trading.backtest.stops import trade_signals
-from trading.config import get_settings
 from trading.live import selection, store
 from trading.live.report import frame
-from trading.live.runner import bar_delta, load_frames
+from trading.live.runner import bar_delta, load_frames, session_costs
 
 FINAL = ("closed", "no_trade")
 
@@ -31,7 +30,7 @@ def evaluate(session_id: int) -> int:
     sess = store.info(session_id)
     with db.pool().connection() as conn:
         rows = conn.execute(
-            """SELECT s.id, s.symbol, s.strategy_key, s.bar_ts, s.entry, s.qty FROM signals s
+            """SELECT s.id, s.symbol, s.strategy_key, s.bar_ts, s.entry, s.qty, s.side FROM signals s
                LEFT JOIN signal_outcomes o ON o.signal_id = s.id
                WHERE s.session_id = %s AND s.bar_ts IS NOT NULL AND (o.signal_id IS NULL OR o.status <> ALL(%s))""",
             (session_id, list(FINAL)),
@@ -42,7 +41,7 @@ def evaluate(session_id: int) -> int:
     for r in rows:
         groups[(r[2], r[1])].append(r)
     runs = {r.key: r.strategy for r in selection.build_runs(sess.specs)}
-    bt = get_settings().backtest
+    bt = session_costs(sess)
     default_notional = sess.budget * sess.cfg.max_position_frac
     out = []
     for (key, sym), items in groups.items():
@@ -52,12 +51,13 @@ def evaluate(session_id: int) -> int:
         df = load_frames(sess.exchange, [sym], sess.timeframe, start).get(sym)
         if df is None:
             continue
-        sig = trade_signals(runs[key], df, sess.cfg.default_stop_atr)
+        sig = trade_signals(runs[key], df, sess.cfg.default_stop_atr, sess.allow_short)
         market = Market.from_df(df)
         cost = CostModel.from_instrument(db.instrument(sess.exchange, sym), bt)
-        for sid, _, _, bar_ts, entry, qty in items:
+        for sid, _, _, bar_ts, entry, qty, side in items:
             notional = float(qty) * float(entry) if qty and entry else default_notional
-            out.append((sid, *single_trade(market, sig, cost, store.utc(bar_ts), notional)))
+            out.append((sid, *single_trade(market, sig, cost, store.utc(bar_ts), notional,
+                                           -1 if side == "short" else 1)))
     with db.pool().connection() as conn, conn.cursor() as cur:
         cur.executemany(
             """INSERT INTO signal_outcomes (signal_id, status, entry_ts, exit_ts, exit_reason, gross_ret, net_ret, bars)
@@ -70,7 +70,8 @@ def evaluate(session_id: int) -> int:
     return len(out)
 
 
-def single_trade(market: Market, sig: Signals, cost: CostModel, bar_ts: pd.Timestamp, notional: float) -> tuple:
+def single_trade(market: Market, sig: Signals, cost: CostModel, bar_ts: pd.Timestamp, notional: float,
+                 side: int = 1) -> tuple:
     """(status, entry_ts, exit_ts, exit_reason, gross_ret, net_ret, bars) of the one entry signalled at bar_ts."""
     idx = market.index
     if bar_ts not in idx:
@@ -79,8 +80,15 @@ def single_trade(market: Market, sig: Signals, cost: CostModel, bar_ts: pd.Times
     if i + 1 >= len(idx):
         return ("pending", None, None, None, None, None, None)      # fills at the next open, not there yet
     entry = np.zeros(len(idx), bool)
-    entry[i] = sig.entry[i]
-    one = Signals(entry, sig.exit, sig.stop, sig.target, sig.initial_stop)
+    if side > 0:
+        entry[i] = sig.entry[i]
+        one = Signals(entry, sig.exit, sig.stop, sig.target, sig.initial_stop)
+    else:
+        if sig.short_entry is not None:
+            entry[i] = sig.short_entry[i]
+        one = Signals(np.zeros(len(idx), bool), sig.exit, sig.stop, sig.target, sig.initial_stop,
+                      short_entry=entry, short_exit=sig.short_exit, short_stop=sig.short_stop,
+                      short_target=sig.short_target, short_initial_stop=sig.short_initial_stop)
     res = simulate(market, one, cost, start=i, capital=notional)
     if not res.trades:
         return ("no_trade", None, None, None, None, None, None)     # no usable stop: the session skips it too

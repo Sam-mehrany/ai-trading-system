@@ -8,18 +8,39 @@ from pathlib import Path
 
 import yaml
 from dotenv import load_dotenv
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 ROOT = Path(__file__).resolve().parents[2]
 
 
+class OandaSettings(BaseModel):
+    environment: str = "practice"      # practice / live; OANDA_API_TOKEN and OANDA_ACCOUNT_ID live in .env
+
+
+class MT5Settings(BaseModel):
+    terminal_path: str | None = None   # terminal64.exe; None: the installed / running terminal
+    server_time: str = "NY+7"          # broker clock: NY+7 (US DST), EET (EU DST), UTC, or fixed like UTC+2
+    symbol_suffix: str = ""            # some brokers name pairs EURUSD.m or EURUSDpro
+    # MT5_LOGIN / MT5_PASSWORD / MT5_SERVER in .env are optional: a terminal already logged in is used as is
+
+
 class MarketSettings(BaseModel):
-    asset_class: str = "crypto"
-    exchange: str = "binance"
-    quote: str = "USDT"
+    asset_class: str = "crypto"        # crypto / forex
+    exchange: str = "binance"          # data source: a ccxt exchange id, or "mt5" / "oanda" (forex)
+    quote: str = "USDT"                # crypto: quote currency of the watchlist; forex: account currency
     watchlist_size: int = 20
     watchlist: list[str] = Field(default_factory=list)
     exclude: list[str] = Field(default_factory=list)
+    account: str = "spot"              # spot: buys with cash, long only; margin: long and short, with leverage
+    fee: float | None = None           # commission per side as a fraction of notional; None: the exchange's fee
+    costs: dict = Field(default_factory=dict)   # overrides of the `backtest` cost settings for this market
+    paper: dict = Field(default_factory=dict)   # overrides of the `paper` defaults for this market's sessions
+    oanda: OandaSettings = Field(default_factory=OandaSettings)
+    mt5: MT5Settings = Field(default_factory=MT5Settings)
+
+    @property
+    def allow_short(self) -> bool:
+        return self.account == "margin"
 
 
 class DataSettings(BaseModel):
@@ -69,6 +90,7 @@ class PaperSettings(BaseModel):
     llm_veto: bool = True
     llm_fail_open: bool = True
     llm_shadow: bool = True            # the LLM also picks among all candidates; recorded only, never traded
+    max_leverage: float = 1.0          # margin accounts: total open notional <= equity x this
     lookback_bars: int = 2000          # history loaded per run: indicator warm-up for the live signals
 
 
@@ -94,7 +116,8 @@ class LoggingSettings(BaseModel):
 
 
 class Settings(BaseModel):
-    market: MarketSettings = Field(default_factory=MarketSettings)
+    active_market: str = "crypto"      # which market commands work on; `trading --market forex ...` overrides
+    markets: dict[str, MarketSettings] = Field(default_factory=lambda: {"crypto": MarketSettings()})
     data: DataSettings = Field(default_factory=DataSettings)
     backtest: BacktestSettings = Field(default_factory=BacktestSettings)
     validation: ValidationSettings = Field(default_factory=ValidationSettings)
@@ -102,6 +125,38 @@ class Settings(BaseModel):
     paper: PaperSettings = Field(default_factory=PaperSettings)
     llm: LLMSettings = Field(default_factory=LLMSettings)
     logging: LoggingSettings = Field(default_factory=LoggingSettings)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _legacy_single_market(cls, data):
+        """Before forex there was one `market:` block; it becomes the market named crypto."""
+        if isinstance(data, dict) and isinstance(data.get("market"), dict):
+            data = dict(data)
+            data.setdefault("markets", {"crypto": data.pop("market")})
+        return data
+
+    @model_validator(mode="after")
+    def _known_active_market(self):
+        if self.active_market not in self.markets:
+            raise ValueError(f"active market {self.active_market!r} is not one of {sorted(self.markets)}")
+        return self
+
+    @property
+    def market(self) -> MarketSettings:
+        return self.markets[self.active_market]
+
+    def market_for_exchange(self, exchange: str) -> MarketSettings:
+        """The market whose data source is `exchange` (sessions and candles store the exchange id)."""
+        for m in self.markets.values():
+            if m.exchange == exchange:
+                return m
+        raise KeyError(f"no market in settings uses exchange {exchange!r}")
+
+    def costs_for(self, market: MarketSettings) -> BacktestSettings:
+        return self.backtest.model_copy(update=market.costs)
+
+    def paper_for(self, market: MarketSettings) -> PaperSettings:
+        return PaperSettings.model_validate({**self.paper.model_dump(), **market.paper})
 
     @property
     def database_url(self) -> str:
@@ -117,5 +172,7 @@ class Settings(BaseModel):
 def get_settings(path: Path | None = None) -> Settings:
     load_dotenv(ROOT / ".env")
     path = path or ROOT / "config" / "settings.yaml"
-    raw = yaml.safe_load(path.read_text(encoding="utf-8")) if path.exists() else {}
-    return Settings.model_validate(raw or {})
+    raw = (yaml.safe_load(path.read_text(encoding="utf-8")) if path.exists() else {}) or {}
+    if os.getenv("TRADING_MARKET"):                      # set by `trading --market ...`
+        raw = {**raw, "active_market": os.environ["TRADING_MARKET"]}
+    return Settings.model_validate(raw)

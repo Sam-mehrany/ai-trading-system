@@ -51,9 +51,11 @@ def messages(sess: SessionInfo, rep: StepReport) -> list[str]:
         o = f.order
         stop = f", stop {o.stop:.6g}" if o is not None and o.stop is not None else ""
         target = f", target {o.target:.6g}" if o is not None and o.target is not None else ""
-        out.append(f"{tag} BUY {f.symbol} {f.qty:.6g} @ {f.price:.6g} ({o.strategy_key if o else '?'}){stop}{target}")
+        verb = "BUY" if f.side == "buy" else "SELL SHORT"
+        out.append(f"{tag} {verb} {f.symbol} {f.qty:.6g} @ {f.price:.6g} ({o.strategy_key if o else '?'}){stop}{target}")
     for t in rep.closed:
-        out.append(f"{tag} SELL {t.symbol} @ {t.exit_price:.6g} ({t.exit_reason}): "
+        verb = "SELL" if t.side > 0 else "BUY TO COVER"
+        out.append(f"{tag} {verb} {t.symbol} @ {t.exit_price:.6g} ({t.exit_reason}): "
                    f"{t.pnl:+.2f} ({t.net_ret * 100:+.2f}% after costs)")
     for kind, symbol, message, _, _ in rep.events:
         out.append(f"{tag} {kind.upper()}{' ' + symbol if symbol else ''}: {message}")

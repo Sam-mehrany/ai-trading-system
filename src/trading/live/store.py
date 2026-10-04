@@ -43,10 +43,16 @@ class SessionInfo:
     symbols: list[str]
     started_at: pd.Timestamp
     last_bar_ts: pd.Timestamp | None
+    account: str = "spot"         # spot / margin (live/models.py)
+    account_ccy: str | None = None
 
     @property
     def ports(self) -> dict[str, int]:
         return {s.key: s.port_id for s in self.specs}
+
+    @property
+    def allow_short(self) -> bool:
+        return self.account == "margin"
 
 
 def dec(x) -> Decimal | None:
@@ -68,28 +74,32 @@ _ORDER_TYPE = {"stop": "stop", "target": "limit"}       # everything else is a m
 
 def create(mode: str, exchange: str, timeframe: str, budget: float, cfg: PaperSettings,
            specs: list[StrategySpec], symbols: list[str], name: str | None = None,
-           start_after: pd.Timestamp | None = None) -> int:
+           start_after: pd.Timestamp | None = None, account: str = "spot", account_ccy: str | None = None) -> int:
     """New session. It trades bars that close after `start_after` (None: from the first bar)."""
+    if account not in ("spot", "margin"):
+        raise ValueError(f"unknown account type {account!r}")
+    if account == "margin" and not account_ccy:
+        raise ValueError("a margin session needs its account currency")
     with db.pool().connection() as conn:
         return conn.execute(
             """INSERT INTO sessions (mode, exchange, timeframe, budget, risk_profile, name, status, strategies,
-                   cash, equity_peak, last_bar_ts, symbols, day_start_equity)
-               VALUES (%s, %s, %s, %s, %s, %s, 'active', %s, %s, %s, %s, %s, %s) RETURNING id""",
+                   cash, equity_peak, last_bar_ts, symbols, day_start_equity, account, account_ccy)
+               VALUES (%s, %s, %s, %s, %s, %s, 'active', %s, %s, %s, %s, %s, %s, %s, %s) RETURNING id""",
             (mode, exchange, timeframe, dec(budget), Jsonb(cfg.model_dump()), name,
              Jsonb(clean([s.to_json() for s in specs])), dec(budget), dec(budget), start_after, symbols,
-             dec(budget)),
+             dec(budget), account, account_ccy),
         ).fetchone()[0]
 
 
 _INFO_COLS = ("id, name, mode, exchange, timeframe, budget, status, risk_profile, strategies, symbols, "
-              "started_at, last_bar_ts")
+              "started_at, last_bar_ts, account, account_ccy")
 
 
 def _info(row) -> SessionInfo:
-    sid, name, mode, ex, tf, budget, status, risk, strategies, symbols, started, last = row
+    sid, name, mode, ex, tf, budget, status, risk, strategies, symbols, started, last, account, ccy = row
     return SessionInfo(sid, name, mode, ex, tf, float(budget), status, PaperSettings.model_validate(risk),
                        [StrategySpec.from_json(s) for s in strategies], list(symbols or []), utc(started),
-                       utc(last))
+                       utc(last), account, ccy)
 
 
 def info(session_id: int, conn: Connection | None = None) -> SessionInfo:
@@ -152,16 +162,16 @@ def step(session_id: int) -> Iterator[tuple[Connection, SessionInfo, SessionStat
 # ---------------------------------------------------------------- state
 
 def load_state(conn: Connection, session_id: int) -> tuple[SessionState, DayState]:
-    cash, peak, status, last, day_start, day_eq, day_trades = conn.execute(
-        "SELECT cash, equity_peak, status, last_bar_ts, day_start, day_start_equity, day_trades "
-        "FROM sessions WHERE id = %s", (session_id,)).fetchone()
-    st = SessionState(session_id, float(cash), float(peak), status, utc(last))
+    cash, peak, status, last, day_start, day_eq, day_trades, account, ccy = conn.execute(
+        "SELECT cash, equity_peak, status, last_bar_ts, day_start, day_start_equity, day_trades, account, "
+        "account_ccy FROM sessions WHERE id = %s", (session_id,)).fetchone()
+    st = SessionState(session_id, float(cash), float(peak), status, utc(last), account=account, account_ccy=ccy)
 
-    for sym, key, qty, px, opened, stop_, target, fee, sig in conn.execute(
-            """SELECT symbol, strategy_key, qty, avg_price, opened_at, stop, target, entry_fee, signal_id
+    for sym, key, qty, px, opened, stop_, target, fee, sig, side in conn.execute(
+            """SELECT symbol, strategy_key, qty, avg_price, opened_at, stop, target, entry_fee, signal_id, side
                FROM positions WHERE session_id = %s ORDER BY opened_at, symbol""", (session_id,)):
         st.positions[sym] = Position(sym, key, float(qty), float(px), utc(opened), fnum(stop_), fnum(target),
-                                     float(fee), sig)
+                                     float(fee), sig, side)
 
     for oid, coid, sym, side, qty, reason, key, bar_ts, stop_, target, sig, sig_px in conn.execute(
             """SELECT id, client_order_id, symbol, side, qty, reason, strategy_key, bar_ts, stop, target,
@@ -184,8 +194,8 @@ def save(conn: Connection, session_id: int, st: SessionState, day: DayState, por
             """INSERT INTO signals (session_id, port_id, symbol, side, entry, stop, target, regime,
                    expected_edge_bps, est_cost_bps, net_edge_bps, llm_verdict, decision, decision_reason,
                    strategy_key, bar_ts, qty, shadow)
-               VALUES (%s, %s, %s, 'long', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING id""",
-            (session_id, ports.get(d.strategy_key), d.symbol, dec(d.entry), dec(d.stop), dec(d.target), d.regime,
+               VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING id""",
+            (session_id, ports.get(d.strategy_key), d.symbol, "long" if d.side > 0 else "short", dec(d.entry), dec(d.stop), dec(d.target), d.regime,
              dec(d.expected_edge_bps), dec(d.est_cost_bps), dec(d.net_edge_bps),
              Jsonb(clean(d.llm_verdict)) if d.llm_verdict is not None else None, d.decision, d.reason,
              d.strategy_key, d.bar_ts, dec(d.qty), Jsonb(clean(d.shadow)) if d.shadow is not None else None),
@@ -217,10 +227,11 @@ def save(conn: Connection, session_id: int, st: SessionState, day: DayState, por
         if st.closed:
             cur.executemany(
                 """INSERT INTO session_trades (session_id, symbol, strategy_key, entry_ts, exit_ts, qty,
-                       entry_price, exit_price, fees, pnl, net_ret, exit_reason)
-                   VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+                       entry_price, exit_price, fees, pnl, net_ret, exit_reason, side, financing)
+                   VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
                 [(session_id, t.symbol, t.strategy_key, t.entry_ts, t.exit_ts, dec(t.qty), dec(t.entry_price),
-                  dec(t.exit_price), dec(t.fees), dec(t.pnl), dec(t.net_ret), t.exit_reason) for t in st.closed],
+                  dec(t.exit_price), dec(t.fees), dec(t.pnl), dec(t.net_ret), t.exit_reason, t.side,
+                  dec(t.financing)) for t in st.closed],
             )
         if st.journal:
             cur.executemany(
@@ -242,10 +253,10 @@ def save(conn: Connection, session_id: int, st: SessionState, day: DayState, por
             p.signal_id = p.order.decision.signal_id
         conn.execute(
             """INSERT INTO positions (session_id, symbol, qty, avg_price, stop, target, opened_at, strategy_key,
-                   signal_id, entry_fee)
-               VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+                   signal_id, entry_fee, side)
+               VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
             (session_id, p.symbol, dec(p.qty), dec(p.entry_price), dec(p.stop), dec(p.target), p.entry_ts,
-             p.strategy_key, p.signal_id, dec(p.entry_fee)),
+             p.strategy_key, p.signal_id, dec(p.entry_fee), p.side),
         )
 
     conn.execute(

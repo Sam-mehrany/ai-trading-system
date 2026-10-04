@@ -7,7 +7,7 @@ from decimal import Decimal
 import numpy as np
 import pandas as pd
 
-from trading import db
+from trading import db, fx
 
 
 def frame(sql: str, params: tuple = ()) -> pd.DataFrame:
@@ -23,7 +23,8 @@ def frame(sql: str, params: tuple = ()) -> pd.DataFrame:
 
 def sessions() -> pd.DataFrame:
     df = frame(
-        """SELECT s.id, s.name, s.mode, s.timeframe, s.status, s.budget, e.equity, s.started_at, s.last_bar_ts,
+        """SELECT s.id, s.name, s.mode, s.exchange, s.account, s.timeframe, s.status, s.budget, e.equity,
+                  s.started_at, s.last_bar_ts,
                   (SELECT count(*) FROM session_trades t WHERE t.session_id = s.id) AS trades,
                   (SELECT count(*) FROM positions p WHERE p.session_id = s.id) AS open_positions,
                   s.stop_reason
@@ -47,27 +48,39 @@ def equity(session_id: int) -> pd.DataFrame:
     return df
 
 
+def _side(df: pd.DataFrame) -> pd.DataFrame:
+    if len(df) and "side" in df:
+        df["side"] = df["side"].map({1: "long", -1: "short"})
+    return df
+
+
 def trades(session_id: int) -> pd.DataFrame:
-    return frame("""SELECT symbol, strategy_key, entry_ts, exit_ts, qty, entry_price, exit_price, fees, pnl, net_ret,
-                           exit_reason
-                    FROM session_trades WHERE session_id = %s ORDER BY exit_ts, id""", (session_id,))
+    return _side(frame(
+        """SELECT symbol, side, strategy_key, entry_ts, exit_ts, qty, entry_price, exit_price, fees, financing, pnl,
+                  net_ret, exit_reason
+           FROM session_trades WHERE session_id = %s ORDER BY exit_ts, id""", (session_id,)))
 
 
 def positions(session_id: int) -> pd.DataFrame:
-    df = frame("""SELECT p.symbol, p.strategy_key, p.qty, p.avg_price, p.stop, p.target, p.opened_at,
+    """Open positions marked at the last stored close. value: notional in the account currency."""
+    df = frame("""SELECT p.symbol, p.side, p.strategy_key, p.qty, p.avg_price, p.stop, p.target, p.opened_at,
                          (SELECT c.close FROM candles c WHERE c.exchange = s.exchange AND c.symbol = p.symbol
-                              AND c.timeframe = s.timeframe ORDER BY c.ts DESC LIMIT 1) AS last_price
+                              AND c.timeframe = s.timeframe ORDER BY c.ts DESC LIMIT 1) AS last_price,
+                         s.account, s.account_ccy
                   FROM positions p JOIN sessions s ON s.id = p.session_id
                   WHERE p.session_id = %s ORDER BY p.opened_at""", (session_id,))
     if len(df):
-        df["value"] = df["qty"] * df["last_price"]
-        df["unrealized"] = df["qty"] * (df["last_price"] - df["avg_price"])
+        conv = [fx.quote_to_account(sym, px, ccy) if acc == "margin" and ccy and px == px else 1.0
+                for sym, px, acc, ccy in zip(df["symbol"], df["last_price"], df["account"], df["account_ccy"])]
+        df["value"] = df["qty"] * df["last_price"] * conv
+        df["unrealized"] = df["side"] * df["qty"] * (df["last_price"] - df["avg_price"]) * conv
+        df = _side(df.drop(columns=["account", "account_ccy"]))
     return df
 
 
 def decisions(session_id: int, limit: int = 1000) -> pd.DataFrame:
     """Every candidate with its decision, what it would have made (live/outcomes.py) and the LLM shadow pick."""
-    return frame("""SELECT s.bar_ts, s.symbol, s.strategy_key, s.decision, s.decision_reason, o.status AS outcome,
+    return frame("""SELECT s.bar_ts, s.symbol, s.side, s.strategy_key, s.decision, s.decision_reason, o.status AS outcome,
                            o.net_ret AS outcome_ret, (s.shadow->>'picked')::boolean AS llm_pick, s.regime, s.entry,
                            s.stop, s.target, s.qty, s.expected_edge_bps, s.est_cost_bps, s.net_edge_bps, s.llm_verdict
                     FROM signals s LEFT JOIN signal_outcomes o ON o.signal_id = s.id
@@ -126,7 +139,7 @@ def summary(session_id: int, budget: float) -> dict:
     out["open_positions"] = len(pos)
     out["unrealized"] = float(pos["unrealized"].sum()) if len(pos) else 0.0
     f = fills(session_id)
-    entries = f[(f["side"] == "buy") & f["slippage_bps"].notna()] if len(f) else f
+    entries = f[(f["reason"] == "entry") & f["slippage_bps"].notna()] if len(f) else f
     if len(entries):
         out["avg_entry_slippage_bps"] = float(entries["slippage_bps"].mean())
     d = frame("SELECT decision, count(*) AS n FROM signals WHERE session_id = %s GROUP BY decision ORDER BY n DESC",
