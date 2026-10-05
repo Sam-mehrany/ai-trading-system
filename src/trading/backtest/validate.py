@@ -29,6 +29,7 @@ from trading.backtest.engine import Market, Result, Signals, simulate
 from trading.backtest.metrics import (
     deflated_sharpe, equity_metrics, expected_max_sharpe, trade_metrics,
 )
+from trading.backtest.stops import trade_signals
 from trading.config import BacktestSettings, Criteria, ValidationSettings
 from trading.strategies.base import Strategy
 
@@ -39,6 +40,17 @@ class SymbolData:
     market: Market
     cost: CostModel
     df: pd.DataFrame
+    member: np.ndarray | None = None    # point-in-time universe: entries only where True (data/universe.py)
+
+
+def _masked(s: Signals, member: np.ndarray | None) -> Signals:
+    """No new entries while the symbol was not in the universe; open trades still run their course."""
+    if member is None:
+        return s
+    s.entry = s.entry & member
+    if s.short_entry is not None:
+        s.short_entry = s.short_entry & member
+    return s
 
 
 @dataclass
@@ -65,6 +77,7 @@ class Run:
     params: dict
     result: Result
     market: Market
+    member: np.ndarray | None = None      # point-in-time universe membership of the symbol (full history)
 
 
 @dataclass
@@ -90,13 +103,17 @@ def _key(params: dict) -> tuple:
 
 class StrategyValidator:
     def __init__(self, cls: type[Strategy], data: list[SymbolData], timeline: Timeline,
-                 bt: BacktestSettings, cfg: ValidationSettings, bars_per_year: float):
+                 bt: BacktestSettings, cfg: ValidationSettings, bars_per_year: float,
+                 stop_atr: float | None = None, allow_short: bool = False):
         self.cls, self.data, self.tl = cls, data, timeline
         self.bt, self.cfg, self.bars_per_year = bt, cfg, bars_per_year
         self.param_sets = cls.param_sets()
-        # signals are causal, so computing them once on full history and slicing is lookahead-free
+        # signals are causal, so computing them once on full history and slicing is lookahead-free;
+        # stop_atr adds the protective stop paper sessions use (backtest/stops.py); allow_short adds
+        # the strategy's mirrored short side (margin markets such as forex)
         self._signals: dict[tuple, dict[str, Signals]] = {
-            _key(p): {d.symbol: Signals.from_df(cls(**p).signals(d.df)) for d in data}
+            _key(p): {d.symbol: _masked(trade_signals(cls(**p), d.df, stop_atr, allow_short), d.member)
+                      for d in data}
             for p in self.param_sets
         }
 
@@ -126,7 +143,7 @@ class StrategyValidator:
             results = self._run(p, a, b)
             scored.append((self._score(results)[0], p))
             if trial_sharpes:
-                srs.append(bar_sharpe(portfolio_returns((d.symbol, r, d.market) for d, r in results)))
+                srs.append(bar_sharpe(portfolio_returns((d.symbol, r, d.market, d.member) for d, r in results)))
         best = max(scored, key=lambda x: x[0])
         # nothing traded enough: fall back to the documented defaults, not a lucky pick
         params = best[1] if best[0] > -math.inf else dict(self.cls.defaults)
@@ -138,10 +155,10 @@ class StrategyValidator:
         for w, (test_a, test_b) in enumerate(tl.windows):
             params, _ = self._best(tl.start, test_a) if len(self.param_sets) > 1 else (self.param_sets[0], [])
             for d, r in self._run(params, test_a, test_b):
-                oos_runs.append(Run(d.symbol, "wf_oos", w, params, r, d.market))
+                oos_runs.append(Run(d.symbol, "wf_oos", w, params, r, d.market, d.member))
 
         final_params, trial_srs = self._best(tl.start, tl.dev_end, trial_sharpes=True)
-        holdout_runs = [Run(d.symbol, "holdout", None, final_params, r, d.market)
+        holdout_runs = [Run(d.symbol, "holdout", None, final_params, r, d.market, d.member)
                         for d, r in self._run(final_params, tl.dev_end, tl.end)]
 
         rep = StrategyReport(
@@ -167,21 +184,37 @@ class StrategyValidator:
 
 
 def run_portfolio(runs: list[Run]) -> pd.Series:
-    return portfolio_returns((r.symbol, r.result, r.market) for r in runs)
+    return portfolio_returns((r.symbol, r.result, r.market, r.member) for r in runs)
 
 
-def portfolio_returns(parts: Iterable[tuple[str, Result, Market]]) -> pd.Series:
-    """Equal-weight portfolio of the symbols, rebalanced each bar, from stitched run equity."""
+def portfolio_returns(parts: Iterable[tuple]) -> pd.Series:
+    """Equal-weight portfolio of the symbols, rebalanced each bar, from stitched run equity.
+
+    parts: (symbol, result, market) or (symbol, result, market, member). With a point-in-time
+    membership a symbol is part of the portfolio only on bars where it may enter or holds a
+    position: the many coins outside the universe would otherwise add flat zeros and shrink
+    every return and drawdown.
+    """
     per_symbol: dict[str, list[pd.Series]] = {}
-    for symbol, res, market in parts:
+    masked = False
+    for symbol, res, market, *rest in parts:
         eq = pd.Series(res.equity, index=market.index[res.start:res.end])
         prev = eq.shift(1)
         prev.iloc[0] = res.capital
-        per_symbol.setdefault(symbol, []).append(eq / prev - 1)
+        ret = eq / prev - 1
+        member = rest[0] if rest else None
+        if member is not None:
+            live = np.array(member[res.start:res.end], dtype=bool)
+            for t in res.trades:
+                live[t.entry_i - res.start:t.exit_i - res.start + 1] = True
+            ret = ret.where(live)
+            masked = True
+        per_symbol.setdefault(symbol, []).append(ret)
     if not per_symbol:
         return pd.Series(dtype=float)
     frame = pd.DataFrame({s: pd.concat(p).sort_index() for s, p in per_symbol.items()})
-    return frame.mean(axis=1, skipna=True)
+    out = frame.mean(axis=1, skipna=True)
+    return out.fillna(0.0) if masked else out          # a bar with nothing tradable: flat
 
 
 def bar_sharpe(returns: pd.Series) -> float:

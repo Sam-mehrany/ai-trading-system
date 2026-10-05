@@ -4,6 +4,7 @@ import pytest
 
 from trading.backtest.costs import CostModel
 from trading.backtest.engine import Market, Signals, simulate
+from trading.backtest.stops import trade_signals, with_protective_stop
 from trading.config import PaperSettings
 from trading.live.core import DayState, SessionCore, StrategyRun
 from trading.live.decide import Evidence
@@ -57,6 +58,78 @@ def test_paper_loop_matches_backtest_engine(key, params):
     paper_px = [(t.entry_price, t.exit_price) for t in st.closed]
     for (pe, px), (be, bx) in zip(paper_px, bt_px):
         assert pe == pytest.approx(be, rel=5e-4) and px == pytest.approx(bx, rel=5e-4)
+
+
+@pytest.mark.parametrize("key,params", [("ema_cross", {"fast": 10, "slow": 50}), ("rsi2_reversion", {}),
+                                        ("macd_trend", {}), ("donchian_breakout", {}), ("supertrend", {})])
+def test_paper_loop_matches_backtest_with_protective_stop(key, params):
+    """With the stop paper sessions add, the backtest (and so validation) makes the same trades."""
+    df = make_ohlcv(n=1500, seed=5)
+    core = core_for({"X/USDT": df}, key, cfg=full_alloc(default_stop_atr=2.5), **params)
+    st, day = session()
+    core.run(st, day, after=None)
+
+    bt = simulate(Market.from_df(df), trade_signals(REGISTRY[key](**params), df, 2.5), COST)
+    paper = [(t.entry_ts, t.exit_ts, t.exit_reason) for t in st.closed]
+    engine = [(df.index[t.entry_i], df.index[t.exit_i], t.exit_reason) for t in bt.trades if t.exit_reason != "end"]
+    assert paper == engine
+    assert len(paper) > 3
+
+
+def test_protective_stop_rule():
+    idx = pd.date_range("2024-01-01", periods=40, freq="4h", tz="UTC")
+    df = pd.DataFrame({"open": 100.0, "high": 101.0, "low": 99.0, "close": 100.0, "volume": 1.0}, index=idx)
+    sig = pd.DataFrame({"entry": True, "exit": False, "stop": np.nan, "target": np.nan}, index=idx)
+    sig.loc[idx[20], "stop"] = 97.0            # own stop below the close: kept
+    sig.loc[idx[21], "stop"] = 100.5           # own stop above the close: replaced by the ATR stop
+    out = with_protective_stop(sig, df, 2.5)
+    assert not out["entry"].iloc[:13].any()    # ATR(14) not ready: no usable stop, no entry
+    assert out["initial_stop"].iloc[20] == 97.0
+    assert out["initial_stop"].iloc[21] == pytest.approx(100 - 2.5 * 2.0)
+    assert out["stop"].iloc[22:].isna().all()  # trailing column untouched
+    bare = with_protective_stop(sig, df, 0)
+    assert bare["entry"].all() and bare["initial_stop"].iloc[21] != bare["initial_stop"].iloc[21]
+
+
+def _shadow_run(shadow):
+    frames = {f"S{i}/USDT": make_ohlcv(seed=20 + i) for i in range(5)}
+    cfg = full_alloc(risk_per_trade=0.01, max_position_frac=0.2, max_open_positions=2)
+    core = core_for(frames, cfg=cfg, fast=10, slow=50)
+    core.shadow = shadow
+    st, day = session()
+    core.run(st, day, after=None)
+    return st
+
+
+def test_shadow_selector_is_recorded_but_never_changes_orders():
+    calls = []
+
+    def pick_last(pool, ctx):
+        calls.append((len(pool), ctx["slots"]))
+        assert [c.symbol for c, _ in pool] == sorted(c.symbol for c, _ in pool)   # neutral order, not the ranking
+        return {"picks": [{"index": len(pool) - 1, "reason": "last one"}], "note": ""}
+
+    plain, shadowed = _shadow_run(None), _shadow_run(pick_last)
+    assert calls and all(1 <= slots <= 2 for _, slots in calls)
+    trades = lambda st: [(t.symbol, t.entry_ts, t.exit_ts, t.pnl) for t in st.closed]  # noqa: E731
+    assert trades(shadowed) == trades(plain) and len(trades(plain)) > 5
+    assert [d.decision for d in shadowed.decisions] == [d.decision for d in plain.decisions]
+    shown = [d for d in shadowed.decisions if d.shadow]
+    assert shown and all(d.shadow["shown"] for d in shown)
+    picked = [d for d in shown if d.shadow["picked"]]
+    assert len(picked) == len(calls) and all(d.shadow["rank"] == 1 and d.shadow["reason"] == "last one"
+                                             for d in picked)
+    assert not any(d.shadow for d in shadowed.decisions if d.decision in ("rejected_cost", "no_evidence"))
+
+
+def test_shadow_selector_error_is_recorded_and_harmless():
+    def broken(pool, ctx):
+        raise RuntimeError("ollama down")
+
+    plain, shadowed = _shadow_run(None), _shadow_run(broken)
+    assert [(t.symbol, t.entry_ts) for t in shadowed.closed] == [(t.symbol, t.entry_ts) for t in plain.closed]
+    errors = [d.shadow for d in shadowed.decisions if d.shadow]
+    assert errors and all(s["error"] == "ollama down" and not s["picked"] for s in errors)
 
 
 def test_no_evidence_means_no_trades():

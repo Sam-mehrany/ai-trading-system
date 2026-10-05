@@ -1,15 +1,45 @@
 # Main configuration. Secrets (DB password, broker keys) go in .env, not here.
 
-market:
-  asset_class: crypto
-  exchange: binance            # any ccxt exchange id: binance, bybit, okx, kraken, kucoin ...
-  quote: USDT                  # quote currency for the watchlist
-  watchlist_size: 20           # top-N symbols by 24h quote volume
-  watchlist: []                # explicit symbols override auto-selection, e.g. ["BTC/USDT", "ETH/USDT"]
-  # stablecoins, fiat and gold-backed tokens: no tradable volatility of their own
-  exclude: ["USDC/USDT", "FDUSD/USDT", "TUSD/USDT", "DAI/USDT", "USDP/USDT", "EUR/USDT",
-            "USD1/USDT", "USDE/USDT", "BFUSD/USDT", "RLUSD/USDT", "XUSD/USDT", "PYUSD/USDT",
-            "XAUT/USDT", "PAXG/USDT"]
+active_market: crypto           # which market commands work on; `trading --market forex ...` picks another
+
+markets:
+  crypto:
+    asset_class: crypto
+    exchange: binance            # any ccxt exchange id: binance, bybit, okx, kraken, kucoin ...
+    quote: USDT                  # quote currency for the watchlist
+    account: spot                # buys with cash, long only
+    watchlist_size: 20           # top-N symbols by 24h quote volume
+    watchlist: []                # explicit symbols override auto-selection, e.g. ["BTC/USDT", "ETH/USDT"]
+    # stablecoins, fiat and gold-backed tokens: no tradable volatility of their own
+    exclude: ["USDC/USDT", "FDUSD/USDT", "TUSD/USDT", "DAI/USDT", "USDP/USDT", "EUR/USDT",
+              "USD1/USDT", "USDE/USDT", "BFUSD/USDT", "RLUSD/USDT", "XUSD/USDT", "PYUSD/USDT",
+              "XAUT/USDT", "PAXG/USDT"]
+
+  forex:
+    asset_class: forex
+    exchange: mt5                # mt5: a MetaTrader 5 terminal on this PC (Windows; any broker's demo account)
+                                 # oanda: OANDA v20 REST (OANDA_API_TOKEN / OANDA_ACCOUNT_ID in .env)
+    quote: USD                   # the account currency: P&L is booked in it
+    account: margin              # long and short, with leverage
+    # pairs with USD on one side (crosses such as EUR/GBP are not supported yet)
+    watchlist: ["EUR/USD", "GBP/USD", "USD/JPY", "AUD/USD", "USD/CAD", "USD/CHF", "NZD/USD", "XAU/USD"]
+    fee: 0.0                     # commission per side; most demo / standard accounts charge through the spread
+    costs:                       # overrides of `backtest:` below for this market
+      default_fee: 0.0
+      default_spread: 0.0001     # 1 bp until `trading -m forex measure-spreads` has run
+      slip_base: 0.00002         # 0.2 bp per fill
+      impact_k: 0.0              # forex volume is tick count, no basis for a market-impact estimate
+    paper:                       # overrides of `paper:` below for this market's sessions
+      max_position_frac: 2.0     # one position up to 2 x equity (sized by risk_per_trade to the stop)
+      max_leverage: 5.0          # all open positions together up to 5 x equity
+      max_correlation: 0.8       # pairs share currencies: long EUR/USD + short USD/CHF is one bet on the dollar
+    mt5:
+      terminal_path: null        # e.g. "C:/Program Files/MetaTrader 5/terminal64.exe"; null: the installed one
+      server_time: NY+7          # broker clock: NY+7 (most brokers), EET, UTC or fixed like UTC+2;
+                                 # `trading -m forex doctor` compares it with the terminal
+      symbol_suffix: ""          # some brokers name pairs EURUSD.m or EURUSDpro
+    oanda:
+      environment: practice      # practice / live (data only: no orders are ever sent)
 
 data:
   timeframes: ["1h", "4h", "1d"]
@@ -51,6 +81,8 @@ paper:                         # defaults for `trading paper start`; each sessio
   max_correlation: 0.9         # skip a symbol whose 60-bar returns correlate above this with a holding
   llm_veto: true               # the LLM may veto (never create or enlarge) a trade
   llm_fail_open: true          # if the LLM errors, let the code-approved trade through (logged)
+  llm_shadow: true             # the LLM also picks among all candidates: recorded, never traded (`paper outcomes`)
+  lookback_bars: 2000          # candles loaded per run so indicators (EMA 200, 365-bar regime) are warmed up
 
 harvest:
   min_interval_seconds: 8      # politeness: at most one TradingView request per 8 s

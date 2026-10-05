@@ -23,17 +23,66 @@ def bars_per_year(timeframe: str) -> float:
     return 365 * 86400 / ccxt.Exchange.parse_timeframe(timeframe)
 
 
-def load_symbol_data(timeframe: str, symbols: list[str] | None = None) -> list[SymbolData]:
+def annualisation(timeframe: str, asset_class: str, indexes: list[pd.DatetimeIndex]) -> float:
+    """Bars per year for CAGR / Sharpe: crypto trades around the clock; other markets close
+    (forex: weekends), so their bars per year are measured on the data (median over symbols)."""
+    if asset_class == "crypto":
+        return bars_per_year(timeframe)
+    per_year = [len(ix) / ((ix[-1] - ix[0]).total_seconds() / (365.25 * 86400))
+                for ix in indexes if len(ix) > 1 and ix[-1] > ix[0]]
+    return float(pd.Series(per_year).median()) if per_year else bars_per_year(timeframe)
+
+
+PIT_MIN_BARS = 30      # point-in-time: short-lived and delisted coins count too, that is the point
+
+
+def split_at_breaks(df: pd.DataFrame) -> list[pd.DataFrame]:
+    """Split a history where the ticker changed hands or units (data/universe.py, break_starts):
+    across such a break a backtest would book the jump between two assets as a trade result.
+    The universe ranks the parts separately as SYMBOL, SYMBOL#2, ..."""
+    from trading.data.universe import break_starts
+
+    cuts = break_starts(df.index, df["open"].to_numpy(float), df["close"].to_numpy(float), pd.Timedelta(days=1))
+    edges = [0, *cuts, len(df)]
+    return [df.iloc[a:b] for a, b in zip(edges[:-1], edges[1:])]
+
+
+def load_symbol_data(timeframe: str, symbols: list[str] | None = None,
+                     membership: dict[str, set[str]] | None = None) -> list[SymbolData]:
+    """Candles and costs per symbol of the active market.
+
+    membership (data/universe.py): validate on every coin that was in the universe at the
+    time, with entries allowed only during its member months; else today's watchlist.
+    """
+    from trading.data.universe import member_mask, segment_key, universe_symbols
+
     s = get_settings()
-    ex = s.market.exchange
+    market = s.market
+    ex, costs = market.exchange, s.costs_for(market)
+    if symbols is None:
+        symbols = universe_symbols(membership) if membership else db.active_symbols(ex)
+    min_bars = PIT_MIN_BARS if membership else s.validation.min_bars
     out = []
-    for sym in symbols or db.active_symbols(ex):
+    for sym in symbols:
         df = db.load_candles(ex, sym, timeframe)
-        if len(df) < s.validation.min_bars:
+        if len(df) < min_bars:
             log.info("skip %s %s: only %d bars", sym, timeframe, len(df))
             continue
-        cost = CostModel.from_instrument(db.instrument(ex, sym), s.backtest)
-        out.append(SymbolData(sym, Market.from_df(df), cost, df))
+        if not membership:
+            cost = CostModel.from_instrument(db.instrument(ex, sym), costs)
+            out.append(SymbolData(sym, Market.from_df(df), cost, df))
+            continue
+        parts = split_at_breaks(df)
+        if len(parts) > 1:
+            log.info("%s %s: history split at %s (ticker reused or redenominated)", sym, timeframe,
+                     ", ".join(f"{p.index[0]:%Y-%m-%d}" for p in parts[1:]))
+        for k, part in enumerate(parts):
+            key = segment_key(sym, k)               # each asset under the ticker has its own ranking
+            member = member_mask(membership, key, pd.DatetimeIndex(part.index))
+            if len(part) < min_bars or not member.any():
+                continue
+            cost = CostModel.from_instrument(db.instrument(ex, sym), costs)
+            out.append(SymbolData(key, Market.from_df(part), cost, part, member))
     return out
 
 
@@ -55,23 +104,46 @@ def resolve_strategies(keys: list[str] | None, include_ports: bool) -> dict[str,
 
 
 def validate(timeframe: str, strategy_keys: list[str] | None = None,
-             symbols: list[str] | None = None, save: bool = True, include_ports: bool = False):
+             symbols: list[str] | None = None, save: bool = True, include_ports: bool = False,
+             universe: str = "current"):
+    """universe: "current" (today's watchlist) or "pit" (point-in-time membership, no survivorship bias)."""
     s = get_settings()
-    data = load_symbol_data(timeframe, symbols)
+    market = s.market
+    membership = None
+    if universe == "pit":
+        from trading.data.universe import load_membership
+
+        membership = load_membership(market.exchange)
+        if not membership:
+            raise RuntimeError(f"No point-in-time universe for {market.exchange}: run `trading universe build`")
+    elif universe != "current":
+        raise ValueError(f"universe must be 'current' or 'pit', not {universe!r}")
+    data = load_symbol_data(timeframe, symbols, membership)
     if not data:
         raise RuntimeError(f"No symbols with >= {s.validation.min_bars} bars on {timeframe}")
     start = min(d.market.index[0] for d in data)
     end = max(d.market.index[-1] for d in data) + pd.Timedelta(seconds=ccxt.Exchange.parse_timeframe(timeframe))
+    if membership:
+        # after the last ranked month nothing is a member: those bars would only dilute the holdout
+        last = max(m for months in membership.values() for m in months)
+        covered = pd.Timestamp(f"{last}-01", tz="UTC") + pd.offsets.MonthBegin(1)
+        if end > covered:
+            log.warning("The point-in-time universe ends with %s; validating up to %s, not %s. "
+                        "Rerun `trading universe build` to extend it.", last, covered.date(), end.date())
+            end = covered
     timeline = Timeline.build(start, end, s.validation)
     log.info("%s: %d symbols, %s -> %s, holdout from %s", timeframe, len(data),
              start.date(), end.date(), timeline.dev_end.date())
 
     chosen = resolve_strategies(strategy_keys, include_ports)
+    stop_atr = s.paper_for(market).default_stop_atr
+    per_year = annualisation(timeframe, market.asset_class, [d.market.index for d in data])
     reports = []
     for key, (cls, _) in chosen.items():
         t0 = time.perf_counter()
         try:
-            v = StrategyValidator(cls, data, timeline, s.backtest, s.validation, bars_per_year(timeframe))
+            v = StrategyValidator(cls, data, timeline, s.costs_for(market), s.validation, per_year,
+                                  stop_atr=stop_atr, allow_short=market.allow_short)
             reports.append(v.run())
         except Exception:
             # a generated port may still break on some symbol's data; don't lose the whole run
@@ -84,9 +156,12 @@ def validate(timeframe: str, strategy_keys: list[str] | None = None,
     if save:
         ports = {r.key: chosen[r.key][1] or ensure_builtin_port(chosen[r.key][0]) for r in reports}
         config = {
-            "backtest": s.backtest.model_dump(), "validation": s.validation.model_dump(),
+            "backtest": s.costs_for(market).model_dump(), "validation": s.validation.model_dump(),
+            # how the strategies were traded in the test; sessions must trade them the same way
+            "risk": {"default_stop_atr": stop_atr, "allow_short": market.allow_short},
+            "universe": universe,
             "timeline": {"start": str(timeline.start), "dev_end": str(timeline.dev_end), "end": str(timeline.end),
                          "windows": [[str(a), str(b)] for a, b in timeline.windows]},
         }
-        run_id = save_run(s.market.exchange, timeframe, [d.symbol for d in data], config, reports, ports)
+        run_id = save_run(market.exchange, timeframe, [d.symbol for d in data], config, reports, ports)
     return run_id, timeline, reports

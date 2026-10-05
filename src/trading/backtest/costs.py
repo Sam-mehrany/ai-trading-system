@@ -24,6 +24,8 @@ class CostModel:
     half_spread: float
     slip_base: float
     impact_k: float
+    financing_long: float = 0.0     # annual rate on notional while holding (forex swaps); negative = paid
+    financing_short: float = 0.0
 
     @classmethod
     def from_instrument(cls, row: dict | None, cfg: BacktestSettings) -> CostModel:
@@ -35,7 +37,18 @@ class CostModel:
             half_spread=(float(spread) if spread is not None else cfg.default_spread) / 2,
             slip_base=cfg.slip_base,
             impact_k=cfg.impact_k,
+            financing_long=float(row.get("financing_long") or 0.0),
+            financing_short=float(row.get("financing_short") or 0.0),
         )
+
+    def financing(self, side: int, notional: float, days: float) -> float:
+        """Financing earned (+) or paid (-) for holding `notional` for `days` calendar days.
+
+        Calendar days include weekends, which matches the forex convention of charging
+        three nights on Wednesday.
+        """
+        rate = self.financing_long if side > 0 else self.financing_short
+        return notional * rate * days / 365 if rate else 0.0
 
     def adverse(self, notional: float, bar_range_frac: float, bar_dollar_volume: float) -> float:
         """Price concession vs mid for one fill (spread + slippage), excluding the fee."""

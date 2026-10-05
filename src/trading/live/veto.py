@@ -19,7 +19,7 @@ class Review(BaseModel):
 
 
 SYSTEM = (
-    "You are the risk reviewer of a systematic crypto trading system. Each trade you see was produced by a "
+    "You are the risk reviewer of a systematic {asset} trading system. Each trade you see was produced by a "
     "strategy that passed out-of-sample testing and by a risk engine that already sized it and set a stop. "
     "You may VETO a trade only for a concrete reason visible in the data given: e.g. an extreme volatility "
     "spike, a gap or crash in the last bars, a stop that sits inside normal noise, or a price far outside "
@@ -50,13 +50,14 @@ def market_context(df: pd.DataFrame) -> dict:
 
 
 class LLMReviewer:
-    def __init__(self, timeframe: str, llm: LLMClient | None = None):
+    def __init__(self, timeframe: str, llm: LLMClient | None = None, asset_class: str = "crypto"):
         self.timeframe = timeframe
         self.llm = llm or LLMClient()
+        self.system = SYSTEM.format(asset=asset_class)
 
     def __call__(self, c: Candidate, plan: dict) -> dict:
         user = (
-            f"Proposed LONG {c.symbol} on the {self.timeframe} chart, bar closing {c.bar_ts}.\n"
+            f"Proposed {c.direction.upper()} {c.symbol} on the {self.timeframe} chart, bar closing {c.bar_ts}.\n"
             f"Strategy: {c.strategy_key}: {c.strategy_description}\n"
             f"Regime: {c.regime}\n"
             f"Entry ~{c.close:.6g}, "
@@ -66,4 +67,4 @@ class LLMReviewer:
             f"{plan['equity']:.0f}. Expected edge {plan['edge'] * 1e4:.0f} bps vs cost {plan['cost'] * 1e4:.0f} bps.\n"
             f"Market data: {c.context()}"
         )
-        return self.llm.structured(SYSTEM, user, Review).model_dump()
+        return self.llm.structured(self.system, user, Review).model_dump()

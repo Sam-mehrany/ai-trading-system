@@ -243,6 +243,10 @@ Recommendation: **start with one market.** Alpaca paper (stocks) or crypto via c
 simplest. The broker adapter interface keeps others pluggable. If broker availability in
 your country matters, check it now: it changes which of these are open to you.
 
+Done: crypto (Binance spot via ccxt) first; **forex** added as the second market, with data from a
+MetaTrader 5 demo terminal (any broker) or OANDA practice, a margin account, shorts as the
+strategy on the inverted pair, leverage limits and overnight financing (README, "Forex").
+
 ---
 
 ## 8. Project layout
