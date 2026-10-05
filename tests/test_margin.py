@@ -622,16 +622,17 @@ def _margin_ledger_run() -> SessionState:
 
 
 def _ledger(st: SessionState):
-    fills = [(f.symbol, f.side, dec(f.qty), dec(f.price), dec(f.fee), f.ts) for f in st.fills]
+    fills = [(f.symbol, f.side, dec(f.qty), dec(f.price), dec(f.fee), f.ts, dec(f.slippage_bps)) for f in st.fills]
     positions = [(s, p.side, dec(p.qty), dec(p.entry_fee)) for s, p in st.positions.items()]
     trades = [(t.symbol, t.side, dec(t.qty), t.entry_ts, t.exit_ts, dec(t.entry_price), dec(t.exit_price),
-               dec(t.fees), dec(t.financing), dec(t.pnl), dec(t.fx_rate)) for t in st.closed]
+               dec(t.fees), dec(t.financing), dec(t.pnl), dec(t.fx_rate), dec(t.financing_rate)) for t in st.closed]
     return fills, positions, trades
 
 
 def test_reconcile_margin_consistent_ledger_is_clean():
     st = _margin_ledger_run()
     fills, positions, trades = _ledger(st)
+    assert any(t[8] != 0 for t in trades)                     # financing is part of what gets checked
     assert reconcile.compare_margin(D(10_000), dec(st.cash), fills, positions, trades, dec(st.cash), "USD") == []
 
 
@@ -646,7 +647,7 @@ def test_reconcile_margin_reports_balance_fee_and_signed_position_gaps():
     problems = reconcile.compare_margin(D(10_000), cash, fills, positions, trades, cash - 1, "USD")
     assert problems == [f"balance {cash:.6f} but the last equity mark has {cash - 1:.6f}"]
 
-    overcharged = [(*f[:4], f[4] + D("0.5"), f[5]) if k == 0 else f for k, f in enumerate(fills)]
+    overcharged = [(*f[:4], f[4] + D("0.5"), *f[5:]) if k == 0 else f for k, f in enumerate(fills)]
     problems = reconcile.compare_margin(D(10_000), cash, overcharged, positions, trades, cash, "USD")
     assert len(problems) == 1 and problems[0].startswith("fills charged")
 
@@ -660,32 +661,39 @@ def test_reconcile_margin_reports_balance_fee_and_signed_position_gaps():
     assert "GBP/USD: position -2000.0 but fills imply 0" in problems
 
 
-def test_reconcile_margin_recomputes_each_trade_from_its_fills():
+def test_reconcile_margin_recomputes_each_trade_from_its_fills(monkeypatch):
     st = _margin_ledger_run()
     fills, positions, trades = _ledger(st)
     cash = dec(st.cash)
     jpy = next(k for k, t in enumerate(trades) if t[0] == "USD/JPY")
-
-    # P&L booked at the price instead of 1 / price (and the balance moved with it): the books agree
-    # with each other, only the fills and the pair's price give it away
     t = trades[jpy]
-    wrong_rate = t[6]
-    wrong_pnl = t[1] * t[2] * (t[6] - t[5]) * wrong_rate - t[7] + t[8]
-    bad = [*trades[:jpy], (*t[:9], wrong_pnl, wrong_rate), *trades[jpy + 1:]]
-    moved = cash + wrong_pnl - t[9]
-    problems = reconcile.compare_margin(D(10_000), moved, fills, positions, bad, moved, "USD")
-    assert problems == [f"USD/JPY trade {t[3]:%Y-%m-%d %H:%M}: converted at {wrong_rate}, "
-                        f"the pair's price implies {D(repr(1 / float(t[6])))}"]
 
     # a trade whose exit price is not the one its fill recorded
     bad = [*trades[:jpy], (*t[:6], t[6] + 1, *t[7:]), *trades[jpy + 1:]]
     problems = reconcile.compare_margin(D(10_000), cash, fills, positions, bad, cash, "USD")
-    assert len(problems) == 1 and "but the fills say" in problems[0]
+    assert len(problems) == 1 and "have no matching fills" in problems[0]
 
     # P&L that does not follow from its fills
-    bad = [*trades[:jpy], (*t[:9], t[9] + 2, t[10]), *trades[jpy + 1:]]
+    bad = [*trades[:jpy], (*t[:9], t[9] + 2, *t[10:]), *trades[jpy + 1:]]
     problems = reconcile.compare_margin(D(10_000), cash + 2, fills, positions, bad, cash + 2, "USD")
     assert len(problems) == 1 and "but its fills imply" in problems[0]
+
+    # financing that does not follow from its rate and the days held (P&L and balance moved with it)
+    bad = [*trades[:jpy], (*t[:8], t[8] * 100 + 50, t[9] + t[8] * 99 + 50, *t[10:]), *trades[jpy + 1:]]
+    moved = cash + t[8] * 99 + 50
+    problems = reconcile.compare_margin(D(10_000), moved, fills, positions, bad, moved, "USD")
+    assert len(problems) == 1 and problems[0].startswith(f"USD/JPY trade {t[3]:%Y-%m-%d %H:%M}: financing")
+
+
+def test_reconcile_catches_a_conversion_bug_in_the_shared_fx_helper(monkeypatch):
+    # the broker converts with fx.quote_to_account; reconciliation must not trust that same helper
+    from trading import fx
+
+    monkeypatch.setattr(fx, "quote_to_account", lambda symbol, price, account: price if symbol == "USD/JPY" else 1.0)
+    st = _margin_ledger_run()
+    fills, positions, trades = _ledger(st)
+    problems = reconcile.compare_margin(D(10_000), dec(st.cash), fills, positions, trades, dec(st.cash), "USD")
+    assert any(p.startswith("USD/JPY trade") and "converted at" in p for p in problems), problems
 
 
 # ------------------------------------------------------------------------------------------ alerts

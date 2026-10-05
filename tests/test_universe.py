@@ -420,3 +420,35 @@ def test_build_saves_nothing_when_volumes_are_incomplete(pg, tmp_path):
         uni.build(exchange="bad_ex", since="2021-01", cache_dir=tmp_path,
                   client=httpx.Client(transport=httpx.MockTransport(refuse)), sleep=lambda s: None)
     assert uni.load_membership("bad_ex") == {"OLD/USDT": {"2021-01"}}
+
+
+def _days(raw: str, first: str, last: str, price: float, quote_volume: float) -> tuple[str, bytes]:
+    """One monthly 1d file holding the days [first, last] at a flat price."""
+    times = range(ms(first), ms(last) + DAY, DAY)
+    rows = [(t, price, price * 1.01, price * 0.99, price, 1.0, quote_volume / len(times)) for t in times]
+    return key(raw, "1d", first[:7]), zipped(f"{raw}-1d-{first[:7]}.csv", kline_csv(rows))
+
+
+def test_a_reused_ticker_is_ranked_and_validated_as_a_new_asset(pg, tmp_path):
+    from trading.backtest.runner import load_symbol_data
+
+    # XUSDT: the old asset trades until Jan 13 and collapses on huge volume; after a pause a new asset
+    # with the same ticker starts on Feb 1 at 160000x the price (old LUNA -> new LUNA)
+    files = dict([_days("XUSDT", "2021-01-01", "2021-01-13", 5e-5, 5000.0),
+                  _days("XUSDT", "2021-02-01", "2021-02-28", 8.0, 3000.0),
+                  _days("XUSDT", "2021-03-01", "2021-03-31", 8.5, 100.0),
+                  month_file("BTCUSDT", "1d", "2021-01", 1000.0), month_file("BTCUSDT", "1d", "2021-02", 800.0),
+                  month_file("BTCUSDT", "1d", "2021-03", 900.0)])
+    uni.build(exchange="binance", quote="USDT", top_n=1, since="2021-01", timeframes=("1d",), cache_dir=tmp_path,
+              client=client(FakeArchive(files)), sleep=lambda s: None, now_ms=ms("2021-04-02"))
+    membership = uni.load_membership("binance")
+    # February: the old asset is gone (and its crash volume must not carry the new one), so BTC;
+    # March: the new asset on its own February volume
+    assert membership == {"BTC/USDT": {"2021-02", "2021-04"}, "X/USDT#2": {"2021-03"}}
+    assert uni.universe_symbols(membership) == ["BTC/USDT", "X/USDT"]
+
+    assert get_settings().market.exchange == "binance"
+    data = {d.symbol: d for d in load_symbol_data("1d", membership=membership)}
+    x = data["X/USDT#2"]
+    assert "X/USDT" not in data                                   # the old asset was never a member
+    assert x.df.index[0] == pd.Timestamp("2021-02-01", tz="UTC") and x.member.sum() == 31   # March only

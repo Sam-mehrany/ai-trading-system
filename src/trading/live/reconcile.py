@@ -7,11 +7,12 @@ runs against the exchange's balances. Phase 3 is done when sessions run for week
 without a single finding here.
 
 Margin accounts (live/models.py) book P&L in the account currency at the close. There every
-closed trade is recomputed from its two fills (side x qty x price move x conversion rate -
-fees + financing), its conversion rate must match the pair's price, and the balance must
-equal budget + those P&Ls - entry fees of the positions still open. Positions are checked
-as signed quantities (a short is negative), and every fee in the ledger must belong to a
-trade or an open position.
+closed trade is recomputed from its two fills: side x qty x price move x conversion rate -
+fees + financing. The conversion rate is recomputed from the exit's mid price (the exit
+fill's price and recorded slippage give it back) with the rule of the account currency,
+and the financing from its rate and the time held. The balance must equal budget + those
+P&Ls - entry fees of the positions still open. Positions are checked as signed quantities
+(a short is negative), and every fee in the ledger must belong to a trade or an open position.
 """
 
 from __future__ import annotations
@@ -19,7 +20,7 @@ from __future__ import annotations
 from collections import defaultdict
 from decimal import Decimal
 
-from trading import db, fx
+from trading import db
 
 CASH_TOL = Decimal("1e-6")      # relative to the budget
 QTY_TOL = Decimal("1e-9")       # relative to the position
@@ -30,14 +31,16 @@ def check(session_id: int) -> list[str]:
         budget, cash, account, ccy = conn.execute(
             "SELECT budget, cash, account, account_ccy FROM sessions WHERE id = %s", (session_id,)).fetchone()
         fills = conn.execute(
-            """SELECT o.symbol, o.side, f.qty, f.price, f.fee, f.ts FROM fills f JOIN orders o ON o.id = f.order_id
+            """SELECT o.symbol, o.side, f.qty, f.price, f.fee, f.ts, f.slippage_bps
+               FROM fills f JOIN orders o ON o.id = f.order_id
                WHERE o.session_id = %s ORDER BY f.ts, f.id""", (session_id,)).fetchall()
         positions = conn.execute("SELECT symbol, side, qty, entry_fee FROM positions WHERE session_id = %s",
                                  (session_id,)).fetchall()
         mark = conn.execute("SELECT cash FROM session_equity WHERE session_id = %s ORDER BY ts DESC LIMIT 1",
                             (session_id,)).fetchone()
         trades = conn.execute(
-            """SELECT symbol, side, qty, entry_ts, exit_ts, entry_price, exit_price, fees, financing, pnl, fx_rate
+            """SELECT symbol, side, qty, entry_ts, exit_ts, entry_price, exit_price, fees, financing, pnl, fx_rate,
+                      financing_rate
                FROM session_trades WHERE session_id = %s ORDER BY exit_ts, id""", (session_id,)).fetchall()
     marked = mark[0] if mark else None
     if account == "margin":
@@ -75,48 +78,62 @@ def compare(budget: Decimal, cash: Decimal, fills: list[tuple], held: dict[str, 
     return problems
 
 
+def account_rate(symbol: str, mid: Decimal, account_ccy: str) -> Decimal | None:
+    """Account-currency value of one quote unit, by its own rule (independent of the broker's fx helper)."""
+    base, _, quote = symbol.partition("/")
+    if quote == account_ccy:
+        return Decimal(1)
+    if base == account_ccy:
+        return 1 / mid
+    return None
+
+
 def compare_margin(budget: Decimal, cash: Decimal, fills: list[tuple], positions: list[tuple],
                    trades: list[tuple], marked_cash: Decimal | None = None, account_ccy: str | None = None,
                    ) -> list[str]:
     """Pure, testable.
 
-    fills: (symbol, side, qty, price, fee, ts); positions: (symbol, side, qty, entry_fee);
-    trades: (symbol, side, qty, entry_ts, exit_ts, entry_price, exit_price, fees, financing, pnl, fx_rate).
+    fills: (symbol, side, qty, price, fee, ts, slippage_bps); positions: (symbol, side, qty, entry_fee);
+    trades: (symbol, side, qty, entry_ts, exit_ts, entry_price, exit_price, fees, financing, pnl, fx_rate,
+    financing_rate).
     """
     signed: dict[str, Decimal] = defaultdict(Decimal)
     fill_fees = Decimal(0)
-    at: dict[tuple, Decimal] = {}
-    for sym, side, qty, price, fee, ts in fills:
+    at: dict[tuple, list[tuple[Decimal, Decimal | None]]] = defaultdict(list)
+    for sym, side, qty, price, fee, ts, slip in fills:
         signed[sym] += qty if side == "buy" else -qty
         fill_fees += fee
-        at[(sym, side, ts)] = price
+        at[(sym, side, ts)].append((price, slip))
     held = {sym: side * qty for sym, side, qty, _ in positions}
     open_fees = sum((Decimal(fee) for *_, fee in positions), Decimal(0))
 
     problems = []
     tol = CASH_TOL * max(Decimal(1), abs(Decimal(budget)))
     realised = trade_fees = Decimal(0)
-    for sym, side, qty, entry_ts, exit_ts, entry_px, exit_px, fees, financing, pnl, rate in trades:
+    for sym, side, qty, entry_ts, exit_ts, entry_px, exit_px, fees, financing, pnl, rate, fin_rate in trades:
         realised += pnl
         trade_fees += fees
-        opened, closed = at.get((sym, "buy" if side > 0 else "sell", entry_ts)), \
-            at.get((sym, "sell" if side > 0 else "buy", exit_ts))
-        if opened != entry_px or closed != exit_px:
-            problems.append(f"{sym} trade {entry_ts:%Y-%m-%d %H:%M}: prices {entry_px} -> {exit_px} but the fills "
-                            f"say {opened} -> {closed}")
+        name = f"{sym} trade {entry_ts:%Y-%m-%d %H:%M}"
+        entry_fill = [p for p, _ in at.get((sym, "buy" if side > 0 else "sell", entry_ts), []) if p == entry_px]
+        exit_fill = [(p, slip) for p, slip in at.get((sym, "sell" if side > 0 else "buy", exit_ts), [])
+                     if p == exit_px]
+        if not entry_fill or not exit_fill:
+            problems.append(f"{name}: prices {entry_px} -> {exit_px} have no matching fills")
             continue
         expected = side * qty * (exit_px - entry_px) * rate - fees + financing
         if abs(expected - pnl) > tol:
-            problems.append(f"{sym} trade {entry_ts:%Y-%m-%d %H:%M}: P&L {pnl:.6f} but its fills imply {expected:.6f}")
+            problems.append(f"{name}: P&L {pnl:.6f} but its fills imply {expected:.6f}")
+        days = Decimal(repr((exit_ts - entry_ts).total_seconds() / 86400))
+        want_fin = qty * entry_px * fin_rate * days / 365 * rate
+        if abs(want_fin - financing) > tol:
+            problems.append(f"{name}: financing {financing:.6f} but {fin_rate} a year over {days:.4f} days "
+                            f"is {want_fin:.6f}")
         if account_ccy:
-            try:
-                want = Decimal(repr(fx.quote_to_account(sym, float(exit_px), account_ccy)))
-            except ValueError:
-                want = None
-            # converted at the exit mid; the fill sits a spread away from it
-            if want is None or abs(Decimal(rate) / want - 1) > Decimal("0.01"):
-                problems.append(f"{sym} trade {entry_ts:%Y-%m-%d %H:%M}: converted at {rate}, "
-                                f"the pair's price implies {want}")
+            slip = exit_fill[0][1]
+            mid = exit_px / (1 - side * slip / Decimal(10_000)) if slip is not None else exit_px
+            want = account_rate(sym, mid, account_ccy)
+            if want is None or abs(Decimal(rate) / want - 1) > Decimal("1e-9"):
+                problems.append(f"{name}: converted at {rate}, the exit mid {mid:.8g} implies {want}")
 
     expected_cash = Decimal(budget) + realised - open_fees
     if abs(expected_cash - cash) > tol:

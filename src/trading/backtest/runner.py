@@ -34,24 +34,17 @@ def annualisation(timeframe: str, asset_class: str, indexes: list[pd.DatetimeInd
 
 
 PIT_MIN_BARS = 30      # point-in-time: short-lived and delisted coins count too, that is the point
-BREAK_GAP_BARS = 3     # a pause this long, with a price jump beyond BREAK_RATIO, is a different asset
-BREAK_RATIO = 5.0
 
 
-def split_at_breaks(df: pd.DataFrame, timeframe: str) -> list[pd.DataFrame]:
-    """Split a history where the ticker changed hands or units: Binance reuses symbols (old LUNA
-    -> new LUNA, a 20000x jump after an 18-day pause) and redenominates (BNX x0.01). Across such
-    a break a backtest would book the jump as a trade result."""
-    if len(df) < 2:
-        return [df]
-    step = pd.Timedelta(seconds=ccxt.Exchange.parse_timeframe(timeframe))
-    gap = df.index.to_series().diff() > BREAK_GAP_BARS * step
-    ratio = df["open"] / df["close"].shift(1)
-    cuts = list(df.index[gap & ((ratio > BREAK_RATIO) | (ratio < 1 / BREAK_RATIO))])
-    if not cuts:
-        return [df]
-    edges = [df.index[0], *cuts]
-    return [df[(df.index >= a) & (df.index < b)] for a, b in zip(edges, cuts)] + [df[df.index >= cuts[-1]]]
+def split_at_breaks(df: pd.DataFrame) -> list[pd.DataFrame]:
+    """Split a history where the ticker changed hands or units (data/universe.py, break_starts):
+    across such a break a backtest would book the jump between two assets as a trade result.
+    The universe ranks the parts separately as SYMBOL, SYMBOL#2, ..."""
+    from trading.data.universe import break_starts
+
+    cuts = break_starts(df.index, df["open"].to_numpy(float), df["close"].to_numpy(float), pd.Timedelta(days=1))
+    edges = [0, *cuts, len(df)]
+    return [df.iloc[a:b] for a, b in zip(edges[:-1], edges[1:])]
 
 
 def load_symbol_data(timeframe: str, symbols: list[str] | None = None,
@@ -61,7 +54,7 @@ def load_symbol_data(timeframe: str, symbols: list[str] | None = None,
     membership (data/universe.py): validate on every coin that was in the universe at the
     time, with entries allowed only during its member months; else today's watchlist.
     """
-    from trading.data.universe import member_mask, universe_symbols
+    from trading.data.universe import member_mask, segment_key, universe_symbols
 
     s = get_settings()
     market = s.market
@@ -79,16 +72,17 @@ def load_symbol_data(timeframe: str, symbols: list[str] | None = None,
             cost = CostModel.from_instrument(db.instrument(ex, sym), costs)
             out.append(SymbolData(sym, Market.from_df(df), cost, df))
             continue
-        parts = split_at_breaks(df, timeframe)
+        parts = split_at_breaks(df)
         if len(parts) > 1:
             log.info("%s %s: history split at %s (ticker reused or redenominated)", sym, timeframe,
                      ", ".join(f"{p.index[0]:%Y-%m-%d}" for p in parts[1:]))
         for k, part in enumerate(parts):
-            member = member_mask(membership, sym, pd.DatetimeIndex(part.index))
+            key = segment_key(sym, k)               # each asset under the ticker has its own ranking
+            member = member_mask(membership, key, pd.DatetimeIndex(part.index))
             if len(part) < min_bars or not member.any():
                 continue
             cost = CostModel.from_instrument(db.instrument(ex, sym), costs)
-            out.append(SymbolData(sym if k == 0 else f"{sym}#{k + 1}", Market.from_df(part), cost, part, member))
+            out.append(SymbolData(key, Market.from_df(part), cost, part, member))
     return out
 
 

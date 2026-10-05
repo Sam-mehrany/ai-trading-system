@@ -12,7 +12,7 @@ from __future__ import annotations
 import logging
 import time
 from collections import defaultdict
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import date, datetime, timezone
 from pathlib import Path
@@ -33,12 +33,22 @@ T = TypeVar("T")
 R = TypeVar("R")
 
 PROGRESS_EVERY = 25
+DAY_MS = 86_400_000
 
 # pegged and wrapped assets, including ones Binance no longer lists: no volatility of their own
-PEGGED = {"USDC", "BUSD", "TUSD", "PAX", "USDP", "USDS", "USDSB", "SUSD", "UST", "USTC", "DAI", "FDUSD", "USD1",
-          "USDE", "BFUSD", "RLUSD", "XUSD", "PYUSD", "EURI", "AEUR", "EUR", "GBP", "AUD", "BKRW", "FRAX", "U",
+# (not USTC or FRAX: after UST's collapse and FXS's rename they trade freely; pegged months are caught by PEG_BAND)
+PEGGED = {"USDC", "BUSD", "TUSD", "PAX", "USDP", "USDS", "USDSB", "SUSD", "UST", "DAI", "FDUSD", "USD1",
+          "USDE", "BFUSD", "RLUSD", "XUSD", "PYUSD", "EURI", "AEUR", "EUR", "GBP", "AUD", "BKRW", "U",
           "PAXG", "XAUT", "WBTC", "WBETH", "BETH"}
 PEG_BAND = 0.03          # a month whose daily closes all stay within 3 % of 1.0 looks pegged
+
+# Binance reuses tickers (old LUNA -> new LUNA after an 18-day pause, at 20000x the price) and
+# redenominates (BNX x0.01): a pause of more than BREAK_GAP_DAYS together with a jump beyond
+# BREAK_RATIO starts a different asset. It is ranked and validated as SYMBOL#2, never stitched to
+# the old one. The pause is in days, not bars, so daily ranking and intraday validation agree.
+BREAK_GAP_DAYS = 3
+BREAK_RATIO = 5.0
+
 
 
 # ---------------------------------------------------------------- months
@@ -136,8 +146,29 @@ def member_mask(membership: dict[str, set[str]], symbol: str, index: pd.Datetime
 
 
 def universe_symbols(membership: dict[str, set[str]]) -> list[str]:
-    """Every symbol that was a member at least once."""
-    return sorted(s for s, months in membership.items() if months)
+    """Every symbol that was a member at least once (as traded: "LUNA/USDT#2" counts as LUNA/USDT)."""
+    return sorted({base_symbol(s) for s, months in membership.items() if months})
+
+
+def base_symbol(key: str) -> str:
+    """The traded symbol of a ranking key: "LUNA/USDT#2" -> "LUNA/USDT"."""
+    return key.split("#", 1)[0]
+
+
+def segment_key(symbol: str, k: int) -> str:
+    """Ranking key of the k-th (0-based) asset that traded under `symbol`."""
+    return symbol if k == 0 else f"{symbol}#{k + 1}"
+
+
+def break_starts(times: Sequence, opens: Sequence[float], closes: Sequence[float], day) -> list[int]:
+    """Indexes where a different asset starts (see BREAK_GAP_DAYS): a long pause plus a big jump.
+    `day` is one day in the unit of `times` (86_400_000 for milliseconds, a Timedelta for timestamps)."""
+    out = []
+    for i in range(1, len(times)):
+        ratio = opens[i] / closes[i - 1] if closes[i - 1] else 1.0
+        if times[i] - times[i - 1] > BREAK_GAP_DAYS * day and not 1 / BREAK_RATIO <= ratio <= BREAK_RATIO:
+            out.append(i)
+    return out
 
 
 # ---------------------------------------------------------------- storage
@@ -250,20 +281,21 @@ def build(exchange: str = "binance", quote: str = "USDT", top_n: int = 20, since
         raws = ba.archive_symbols(client, quote, sleep)
         log.info("Archive: %d %s pairs on %s (delisted included)", len(raws), quote, exchange)
 
-        def volumes_of(raw: str) -> tuple[dict[str, float], str | None, set[str]]:
-            """(quote volume per month, date of the last daily bar, months it traded like a stablecoin)"""
-            vol: dict[str, float] = defaultdict(float)
-            last, pegs = None, set()
-            for m in ba.months(client, raw, "1d", sleep):
-                if m >= since:
-                    rows = ba.download_month(client, raw, "1d", m, cache_dir, sleep)
-                    for month, v in monthly_volume(rows).items():
-                        vol[month] += v
-                    pegs |= {month for month, flat in monthly_peg(rows).items() if flat}
-                    if rows:
-                        day = datetime.fromtimestamp(max(r[0] for r in rows) / 1000, tz=timezone.utc).date()
-                        last = max(last or "", day.isoformat())
-            return dict(vol), last, pegs
+        def volumes_of(raw: str) -> list[tuple[int, dict[str, float], str, set[str]]]:
+            """Per asset that traded under the ticker (see break_starts): (segment number, quote volume
+            per month, date of its last daily bar, months it traded like a stablecoin)."""
+            rows = sorted((r for m in ba.months(client, raw, "1d", sleep) if m >= since
+                           for r in ba.download_month(client, raw, "1d", m, cache_dir, sleep)), key=lambda r: r[0])
+            if not rows:
+                return []
+            cuts = break_starts([r[0] for r in rows], [r[1] for r in rows], [r[4] for r in rows], DAY_MS)
+            out = []
+            for k, (a, b) in enumerate(zip([0, *cuts], [*cuts, len(rows)])):
+                seg = rows[a:b]
+                last = datetime.fromtimestamp(seg[-1][0] / 1000, tz=timezone.utc).date().isoformat()
+                pegs = {month for month, flat in monthly_peg(seg).items() if flat}
+                out.append((k, monthly_volume(seg), last, pegs))
+            return out
 
         volumes: dict[str, dict[str, float]] = {}
         last_seen: dict[str, str] = {}
@@ -273,9 +305,13 @@ def build(exchange: str = "binance", quote: str = "USDT", top_n: int = 20, since
             if err is not None:
                 log.error("%s: daily volumes failed: %s", raw, err)
                 failed.append(raw)
-            elif res[0]:
-                sym = ba.canonical(raw, quote)
-                volumes[sym], last_seen[sym], pegged[sym] = res
+            else:
+                if len(res) > 1:
+                    log.info("%s: %d different assets traded under this ticker; ranked separately", raw, len(res))
+                for k, vol, last, pegs in res:
+                    if vol:
+                        key_ = segment_key(ba.canonical(raw, quote), k)
+                        volumes[key_], last_seen[key_], pegged[key_] = vol, last, pegs
             if i % PROGRESS_EVERY == 0 or i == len(raws):
                 log.info("Volumes: %d/%d symbols", i, len(raws))
         if failed:
@@ -283,6 +319,7 @@ def build(exchange: str = "binance", quote: str = "USDT", top_n: int = 20, since
                                   "nothing saved, rerun to retry (downloads are cached)")
 
         exclude |= {f"{base}/{quote}" for base in PEGGED}
+        exclude |= {segment_key(sym, k) for sym in set(exclude) for k in range(1, 10)}
         ranking = rank_universe(volumes, top_n, exclude, last_seen, pegged)
         n_rows = save_membership(exchange, ranking)
         members = universe_symbols(membership_of(ranking))

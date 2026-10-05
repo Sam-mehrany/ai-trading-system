@@ -232,6 +232,30 @@ def test_unreachable_terminal_raises_after_one_reconnect():
     assert len(mt5.calls.initialize) == 2                     # the constructor's, plus one reconnect
 
 
+@pytest.mark.parametrize("failure", ["initialize", "select", "rates"])
+def test_a_failed_reconnect_is_an_outage_not_missing_history(failure):
+    mt5 = fake_mt5(error=(-10004, "No IPC connection"))
+    mt5.copy_rates_range = lambda *a: None
+    p = make(mt5, server_time="UTC")
+    if failure == "initialize":
+        mt5.initialize = lambda **kw: False                    # e.g. (-6, "Authorization failed") after a restart
+    elif failure == "select":
+        selects = []
+        mt5.symbol_select = lambda name, enable: selects.append(name) or len(selects) == 1   # only before the outage
+    with pytest.raises(RuntimeError, match="MT5"):
+        p.fetch_closed_ohlcv("EUR/USD", "1h", utc_ms(2024, 1, 15), now_ms=utc_ms(2024, 1, 16))
+
+
+def test_a_terminal_cut_off_from_its_broker_raises():
+    mt5 = fake_mt5()
+    mt5.terminal_info = lambda: SimpleNamespace(connected=False)
+    with pytest.raises(RuntimeError, match="not connected"):
+        make(mt5, server_time="UTC").fetch_closed_ohlcv("EUR/USD", "1h", utc_ms(2024, 1, 15), now_ms=utc_ms(2024, 1, 16))
+    mt5.terminal_info = lambda: SimpleNamespace(connected=True)
+    assert make(mt5, server_time="UTC").fetch_closed_ohlcv(
+        "EUR/USD", "1h", utc_ms(2024, 1, 15), now_ms=utc_ms(2024, 1, 16)) == []
+
+
 def test_reconnect_recovers_after_a_terminal_restart():
     arr = rates(server_s(2024, 1, 15) + 3600 * np.arange(3))
     state = {"up": False}
@@ -252,7 +276,7 @@ def test_a_bar_that_just_ended_waits_for_its_last_ticks():
     end_of_11 = utc_ms(2024, 1, 15, 12)
     p.milliseconds = lambda: end_of_11 + 2_000              # 2 s after the 11:00 bar ended
     assert [c[0] for c in p.fetch_closed_ohlcv("EUR/USD", "1h", utc_ms(2024, 1, 15, 10))] == [utc_ms(2024, 1, 15, 10)]
-    p.milliseconds = lambda: end_of_11 + 6_000
+    p.milliseconds = lambda: end_of_11 + 11_000
     assert len(p.fetch_closed_ohlcv("EUR/USD", "1h", utc_ms(2024, 1, 15, 10))) == 2
     # an explicit end in the past (backward fill) is not affected
     assert len(p.fetch_closed_ohlcv("EUR/USD", "1h", utc_ms(2024, 1, 15, 10), now_ms=end_of_11)) == 2
@@ -435,15 +459,41 @@ def test_measure_spread_median_of_ticks():
 
 def test_last_price_and_clock_diagnostics():
     now_s = utc_ms(2024, 1, 16, 12) / 1000
-    tick = SimpleNamespace(bid=1.0999, ask=1.1001, time=int(now_s + 2 * 3600 - 40))   # tick 40 s old
-    p = make(fake_mt5(ticks={"EURUSD": tick}))
+    server_now = now_s + 2 * 3600                                  # NY+7 in winter: UTC+2
+    ticks = iter([SimpleNamespace(bid=1.0999, ask=1.1001, time=int(server_now - 1), time_msc=int(server_now * 1000) - 900),
+                  SimpleNamespace(bid=1.1000, ask=1.1002, time=int(server_now), time_msc=int(server_now * 1000) + 100)])
+    mt5 = fake_mt5()
+    mt5.symbol_info_tick = lambda name: next(ticks)
+    p = make(mt5)
+    assert p.server_offset_hours("EUR/USD", now_s=now_s, sleep=lambda s: None) == 2.0
+    p = make(fake_mt5(ticks={"EURUSD": SimpleNamespace(bid=1.0999, ask=1.1001, time=int(server_now - 40))}))
     assert p.last_price("EUR/USD") == pytest.approx(1.1)
-    assert p.server_offset_hours("EUR/USD", now_s=now_s) == 2.0
     assert p.configured_offset_hours(utc_ms(2024, 1, 16, 12)) == 2.0      # NY+7 in winter
     assert p.configured_offset_hours(utc_ms(2024, 7, 16, 12)) == 3.0      # and in summer
-    assert make(fake_mt5()).server_offset_hours("EUR/USD") is None
-    for stale in (20 * 60, 2 * 86400):                 # a quiet 20 minutes, a weekend: no reading, not a wrong one
-        old = SimpleNamespace(bid=1.0999, ask=1.1001, time=int(now_s + 2 * 3600 - stale))
-        assert make(fake_mt5(ticks={"EURUSD": old})).server_offset_hours("EUR/USD", now_s=now_s) is None
+    assert make(fake_mt5()).server_offset_hours("EUR/USD", sleep=lambda s: None) is None
     with pytest.raises(RuntimeError, match="no tick"):
         make(fake_mt5()).last_price("EUR/USD")
+
+
+@pytest.mark.parametrize("age_s", [10, 30 * 60, 60 * 60, 6 * 3600, 14 * 3600 + 10])
+def test_a_tick_that_does_not_move_never_gives_a_clock_reading(age_s):
+    # Saturday: Friday's last tick sits on the half-hour grid at many ages; only a live tick tells the time
+    now_s = utc_ms(2024, 1, 13, 12) / 1000
+    stale = SimpleNamespace(bid=1.0999, ask=1.1001, time=int(now_s + 2 * 3600 - age_s),
+                            time_msc=int((now_s + 2 * 3600 - age_s) * 1000))
+    waits = []
+    p = make(fake_mt5(ticks={"EURUSD": stale, "USDJPY": None}, known=("EURUSD", "USDJPY")))
+    assert p.server_offset_hours(["EUR/USD", "USD/JPY"], now_s=now_s, sleep=waits.append) is None
+    assert sum(waits) == 5.0                                       # watched for a few seconds, then gave up
+
+
+def test_the_clock_is_read_from_whichever_symbol_ticks():
+    now_s = utc_ms(2024, 7, 16, 3) / 1000
+    server_now = now_s + 3 * 3600                                  # NY+7 in summer: UTC+3
+    quiet = SimpleNamespace(bid=1.0, ask=1.0002, time=int(server_now - 1800), time_msc=int((server_now - 1800) * 1000))
+    seq = iter([int(server_now * 1000) - 2000, int(server_now * 1000) - 2000, int(server_now * 1000)])
+    mt5 = fake_mt5(known=("EURUSD", "AUDUSD"))
+    mt5.symbol_info_tick = lambda name: quiet if name == "EURUSD" else SimpleNamespace(
+        bid=0.66, ask=0.6601, time=0, time_msc=next(seq))
+    p = make(mt5)
+    assert p.server_offset_hours(["EUR/USD", "AUD/USD"], now_s=now_s, sleep=lambda s: None) == 3.0

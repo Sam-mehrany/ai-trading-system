@@ -37,7 +37,8 @@ from trading.live.store import SessionInfo
 log = logging.getLogger(__name__)
 
 DATA_GRACE = pd.Timedelta(minutes=10)
-LAG_ERROR_BARS = 3          # markets with closures: a symbol this many bars behind is an error (alerted)
+LAG_ERROR_BARS = 3          # markets with closures: a symbol this many bars behind ...
+LAG_TOLERANCE = pd.Timedelta(hours=2)   # ... and more than this behind is an error (alerted)
 CLOSED_BACKOFF = pd.Timedelta(minutes=15)
 
 
@@ -136,15 +137,19 @@ def horizon(frames: dict[str, pd.DataFrame], now: pd.Timestamp, step: pd.Timedel
 def lag_kind(sess: SessionInfo, frames: dict[str, pd.DataFrame], lagging: list[str], until: pd.Timestamp) -> str:
     """Journal kind for symbols missing the newest bar: "error" is alerted, "data" only recorded.
 
-    Crypto trades around the clock, so any missing bar is an error. Forex instruments open at
-    slightly different times (gold an hour after the pairs on Sunday), so a lag of a bar or two
-    is normal there; it is counted in bars that exist (the weekend is not a lag of 48 bars).
+    Crypto trades around the clock, so any missing bar is an error. Forex instruments keep
+    slightly different hours (gold pauses an hour a day and opens an hour after the pairs on
+    Sunday), so a short lag is normal there. It is counted in bars that most symbols have, so
+    neither the weekend nor a 24/7 instrument in the watchlist turns into a lag of many bars.
     """
     if asset_class(sess) == "crypto":
         return "error"
-    idx = pd.DatetimeIndex(sorted(set().union(*(df.index for df in frames.values()))))
-    behind = max(int(((idx > frames[sym].index[-1]) & (idx <= until)).sum()) for sym in lagging)
-    return "error" if behind >= LAG_ERROR_BARS else "data"
+    start = min(frames[sym].index[-1] for sym in lagging)
+    seen = Counter(t for df in frames.values() for t in df.index[(df.index > start) & (df.index <= until)])
+    bars = [t for t, n in seen.items() if 2 * n >= len(frames)]
+    behind = max(sum(t > frames[sym].index[-1] for t in bars) for sym in lagging)
+    late = behind >= LAG_ERROR_BARS and behind * bar_delta(sess.timeframe) > LAG_TOLERANCE
+    return "error" if late else "data"
 
 
 def _report(st: SessionState, rep: StepReport, bars: int) -> None:
@@ -208,15 +213,19 @@ def _evaluate_outcomes(session_id: int) -> None:
         log.exception("outcome evaluation failed for session %s", session_id)
 
 
-def sync(source: Provider, timeframe: str, symbols: list[str]) -> None:
+def sync(source: Provider, timeframe: str, symbols: list[str]) -> list[str]:
+    """Top up each symbol's candles; returns "symbol: error" for each one that failed."""
     from trading.data.ingest import sync_symbol
 
     days = get_settings().data.backfill_days
+    failed = []
     for sym in symbols:
         try:
             sync_symbol(source, sym, timeframe, days)
-        except Exception:
+        except Exception as e:
             log.exception("sync failed for %s %s", sym, timeframe)
+            failed.append(f"{sym}: {str(e)[:200]}")
+    return failed
 
 
 class Providers:
@@ -294,18 +303,30 @@ def _cycle(session_ids: list[int] | None, providers: Providers | None, once: boo
             due.append(sess)
     if once and not due:
         log.info("%s: no new closed bar yet.", f"{len(ids)} session(s)" if ids else "No runnable sessions")
+    unsynced: set[tuple[str, str]] = set()        # (exchange, timeframe) whose data could not be fetched now
     if providers is not None:
         for (ex, tf), syms in _symbols_by_market(due).items():
             try:
                 source = providers.get(ex)
             except Exception as e:
                 log.exception("no data provider for %s", ex)
+                unsynced.add((ex, tf))
                 if ("provider", ex) not in failing:
                     alerts.send(f"Paper runner: cannot reach {ex}: {str(e)[:300]}")
                     failing.add(("provider", ex))
                 continue
             failing.discard(("provider", ex))
-            sync(source, tf, syms)
+            errors = sync(source, tf, syms)
+            # one symbol's hiccup is retried quietly (a persistent gap is alerted as a lagging symbol);
+            # most of a market failing at once is an outage, e.g. the MetaTrader terminal is down
+            if errors and len(errors) * 2 >= len(syms):
+                unsynced.add((ex, tf))
+                if ("sync", ex, tf) not in failing:
+                    alerts.send(f"Paper runner: {ex} {tf} data could not be fetched for {len(errors)} of "
+                                f"{len(syms)} symbols; sessions wait for it. {errors[0]}")
+                    failing.add(("sync", ex, tf))
+            else:
+                failing.discard(("sync", ex, tf))
     for sess in due:
         try:
             rep = advance(sess.id)
@@ -319,8 +340,8 @@ def _cycle(session_ids: list[int] | None, providers: Providers | None, once: boo
         if rep.waiting:
             log.info("session %s: %s", sess.id, rep.waiting)
             newest = _newest(sess)
-            if rep.waiting == "no new bar" and newest is not None and \
-                    now >= newest + 3 * bar_delta(sess.timeframe):
+            if rep.waiting == "no new bar" and (sess.exchange, sess.timeframe) not in unsynced and \
+                    newest is not None and now >= newest + 3 * bar_delta(sess.timeframe):
                 quiet[sess.id] = now + CLOSED_BACKOFF     # market closed (weekend, holiday): ask less often
             continue
         quiet.pop(sess.id, None)
@@ -342,7 +363,7 @@ def _symbols_by_market(sessions: list[SessionInfo]) -> dict[tuple[str, str], lis
 
 def start_session(timeframe: str, budget: float, keys: list[str] | None = None, allow_unvalidated: bool = False,
                   symbols: list[str] | None = None, name: str | None = None, overrides: dict | None = None,
-                  mode: str = "paper", start_after: pd.Timestamp | None = None,
+                  mode: str = "paper", start_after: pd.Timestamp | None = None, universe: str | None = None,
                   ) -> tuple[int, list[selection.StrategySpec], list[str]]:
     """A new session on the active market, with that market's account type and paper overrides."""
     s = get_settings()
@@ -353,7 +374,7 @@ def start_session(timeframe: str, budget: float, keys: list[str] | None = None, 
         raise ValueError(f"Unknown paper settings: {sorted(unknown)}")
     cfg = PaperSettings.model_validate({**s.paper_for(market).model_dump(), **(overrides or {})})
     specs, notes = selection.select(ex, timeframe, keys, allow_unvalidated, cfg.default_stop_atr,
-                                    market.allow_short)
+                                    market.allow_short, universe)
     if not specs:
         raise ValueError(f"No strategy passed validation on {ex} {timeframe}. Run `trading validate -t {timeframe}`, "
                          f"or name strategies with --strategy and add --allow-unvalidated.")
@@ -381,11 +402,11 @@ def start_session(timeframe: str, budget: float, keys: list[str] | None = None, 
 def replay(timeframe: str, start: pd.Timestamp, end: pd.Timestamp | None = None, budget: float = 10_000,
            keys: list[str] | None = None, allow_unvalidated: bool = False, symbols: list[str] | None = None,
            name: str | None = None, overrides: dict | None = None, use_llm: bool = False,
-           ) -> tuple[int, StepReport, list[str]]:
+           universe: str | None = None) -> tuple[int, StepReport, list[str]]:
     """Run a new replay session over [start, end) of stored history and keep it in the DB."""
     overrides = {**(overrides or {}), "llm_veto": use_llm, "llm_shadow": use_llm}
     sid, _, notes = start_session(timeframe, budget, keys, allow_unvalidated, symbols, name, overrides,
-                                  mode="replay", start_after=start - pd.Timedelta(1, "us"))
+                                  mode="replay", start_after=start - pd.Timedelta(1, "us"), universe=universe)
     sess = store.info(sid)
     step = bar_delta(timeframe)
     frames = load_frames(sess.exchange, sess.symbols, timeframe, start - sess.cfg.lookback_bars * step, end)

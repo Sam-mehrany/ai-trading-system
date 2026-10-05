@@ -444,7 +444,7 @@ def _spec(key, allow_short):
 def verdicts(monkeypatch):
     v = {"ema_cross": _spec("ema_cross", False), "macd_trend": _spec("macd_trend", None),
          "supertrend": _spec("supertrend", True)}
-    monkeypatch.setattr(selection, "latest_verdicts", lambda exchange, timeframe: v)
+    monkeypatch.setattr(selection, "latest_verdicts", lambda exchange, timeframe, universe=None: v)
     return v
 
 

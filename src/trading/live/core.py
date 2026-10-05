@@ -17,7 +17,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 from functools import partial
 
-import ccxt
 import numpy as np
 import pandas as pd
 

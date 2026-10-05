@@ -63,14 +63,14 @@ def test_history_is_split_where_a_ticker_was_reused():
     idx = idx[:5].append(idx[5:] + pd.Timedelta(days=18))              # an 18-day pause ...
     close = np.r_[[5e-5] * 5, [8.0] * 5]                               # ... and a 160000x jump: new LUNA
     df = pd.DataFrame({"open": close, "high": close, "low": close, "close": close, "volume": 1.0}, index=idx)
-    parts = split_at_breaks(df, "1d")
+    parts = split_at_breaks(df)
     assert [len(p) for p in parts] == [5, 5] and parts[1].index[0] == idx[5]
     paused = df.copy()
     paused["open"] = paused["close"] = 1.0                             # a pause alone is not a new asset
-    assert len(split_at_breaks(paused, "1d")) == 1
+    assert len(split_at_breaks(paused)) == 1
     jump = pd.DataFrame({"open": [1.0, 9.0], "high": 9.0, "low": 1.0, "close": [1.0, 9.0], "volume": 1.0},
                         index=pd.date_range("2024-01-01", periods=2, freq="1D", tz=UTC))
-    assert len(split_at_breaks(jump, "1d")) == 1                       # nor is a jump without a pause
+    assert len(split_at_breaks(jump)) == 1                       # nor is a jump without a pause
 
 
 def test_bars_per_year_is_measured_for_markets_that_close():
@@ -133,7 +133,7 @@ def _frames(last: dict[str, str], start: str = "2024-01-12 18:00") -> dict[str, 
 
 
 class _Sess:
-    exchange = "x"
+    exchange, timeframe = "x", "1h"
 
 
 def test_a_symbol_opening_an_hour_late_on_sunday_is_not_an_error(monkeypatch):
@@ -142,6 +142,32 @@ def test_a_symbol_opening_an_hour_late_on_sunday_is_not_an_error(monkeypatch):
     assert runner.lag_kind(_Sess, frames, ["XAU/USD"], pd.Timestamp("2024-01-14 22:00", tz=UTC)) == "data"
     frames = _frames({"EUR/USD": "2024-01-15 01:00", "XAU/USD": "2024-01-14 22:00"})
     assert runner.lag_kind(_Sess, frames, ["XAU/USD"], pd.Timestamp("2024-01-15 01:00", tz=UTC)) == "error"
+
+
+def test_a_24_7_instrument_does_not_turn_the_weekend_into_a_lag(monkeypatch):
+    monkeypatch.setattr(runner, "asset_class", lambda sess: "forex")
+    frames = _frames({"EUR/USD": "2024-01-12 21:00", "USD/JPY": "2024-01-12 21:00"})
+    weekend = pd.date_range("2024-01-12 18:00", "2024-01-13 15:00", freq="1h", tz=UTC)
+    frames["BTC/USD"] = pd.DataFrame({"close": 1.0}, index=weekend)            # a CFD that trades all weekend
+    until = pd.Timestamp("2024-01-13 15:00", tz=UTC)
+    assert runner.lag_kind(_Sess, frames, ["EUR/USD", "USD/JPY"], until) == "data"
+
+
+def test_gold_pausing_an_hour_on_a_15m_session_is_not_an_error(monkeypatch):
+    monkeypatch.setattr(runner, "asset_class", lambda sess: "forex")
+
+    class Sess15:
+        exchange, timeframe = "x", "15m"
+
+    idx = pd.date_range("2024-07-16 18:00", "2024-07-16 21:45", freq="15min", tz=UTC)
+    gold = idx[idx < pd.Timestamp("2024-07-16 21:00", tz=UTC)]                  # 17:00-18:00 New York break
+    frames = {s: pd.DataFrame({"close": 1.0}, index=idx) for s in ("EUR/USD", "GBP/USD", "USD/JPY")}
+    frames["XAU/USD"] = pd.DataFrame({"close": 1.0}, index=gold)
+    assert runner.lag_kind(Sess15, frames, ["XAU/USD"], idx[-1]) == "data"     # 4 bars, one hour
+    longer = pd.date_range("2024-07-16 18:00", "2024-07-17 00:00", freq="15min", tz=UTC)
+    frames = {s: pd.DataFrame({"close": 1.0}, index=longer) for s in ("EUR/USD", "GBP/USD", "USD/JPY")}
+    frames["XAU/USD"] = pd.DataFrame({"close": 1.0}, index=gold)
+    assert runner.lag_kind(Sess15, frames, ["XAU/USD"], longer[-1]) == "error"  # 3 hours: a real gap
 
 
 def test_crypto_alerts_on_any_missing_bar(monkeypatch):

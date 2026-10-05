@@ -230,11 +230,12 @@ def save(conn: Connection, session_id: int, st: SessionState, day: DayState, por
         if st.closed:
             cur.executemany(
                 """INSERT INTO session_trades (session_id, symbol, strategy_key, entry_ts, exit_ts, qty,
-                       entry_price, exit_price, fees, pnl, net_ret, exit_reason, side, financing, fx_rate)
-                   VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+                       entry_price, exit_price, fees, pnl, net_ret, exit_reason, side, financing, fx_rate,
+                       financing_rate)
+                   VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
                 [(session_id, t.symbol, t.strategy_key, t.entry_ts, t.exit_ts, dec(t.qty), dec(t.entry_price),
                   dec(t.exit_price), dec(t.fees), dec(t.pnl), dec(t.net_ret), t.exit_reason, t.side,
-                  dec(t.financing), dec(t.fx_rate)) for t in st.closed],
+                  dec(t.financing), dec(t.fx_rate), dec(t.financing_rate)) for t in st.closed],
             )
         if st.journal:
             cur.executemany(

@@ -43,7 +43,7 @@ TIMEFRAMES = {
 # The terminal refuses ranges longer than its "Max bars in chart" setting (100k by default),
 # so long backfills are requested in date windows spanning well below that.
 CHUNK_BARS = 50_000
-SETTLE_MS = 5_000             # a bar counts as closed this long after its end: its last ticks may still arrive
+SETTLE_MS = 10_000            # a bar counts as closed this long after its end: its last ticks may still arrive
 IPC_ERROR = -10000            # last_error codes -10001..-10005: the terminal is not reachable (not "no data")
 
 # SYMBOL_SWAP_MODE_*: the unit of symbol_info().swap_long / swap_short.
@@ -216,13 +216,29 @@ class MT5Provider(Provider):
         """copy_rates_range, reconnecting once if the terminal went away (restarted, closed, logged out)."""
         rates = self.mt5.copy_rates_range(name, tf, server_start, server_end)
         if rates is None and self._ipc_error():
-            log.warning("MT5 terminal unreachable (%s); reconnecting", self.mt5.last_error())
-            self.mt5.shutdown() if hasattr(self.mt5, "shutdown") else None
-            if self.mt5.initialize(**self._init_kwargs):
-                self._selected.clear()
-                self._select_name(name)
-                rates = self.mt5.copy_rates_range(name, tf, server_start, server_end)
+            lost = self.mt5.last_error()
+            log.warning("MT5 terminal unreachable (%s); reconnecting", lost)
+            if hasattr(self.mt5, "shutdown"):
+                self.mt5.shutdown()
+            # any failure from here on is an outage, never "no data": raise, so nothing is marked as the
+            # end of the history and the runner alerts instead of waiting as if the market were closed
+            if not self.mt5.initialize(**self._init_kwargs):
+                raise RuntimeError(f"MT5 terminal unreachable ({lost}); reconnecting failed: {self.mt5.last_error()}")
+            self._selected.clear()
+            if not self._select_name(name):
+                raise RuntimeError(f"MT5 reconnected, but {name} cannot be selected: {self.mt5.last_error()}")
+            rates = self.mt5.copy_rates_range(name, tf, server_start, server_end)
+            if rates is None:
+                raise RuntimeError(f"MT5 reconnected, but copy_rates_range {name} still fails: "
+                                   f"{self.mt5.last_error()}")
         return rates
+
+    def _check_connected(self) -> None:
+        """A terminal cut off from its broker still serves the bars it has: they would look like a quiet market."""
+        info = self.mt5.terminal_info() if hasattr(self.mt5, "terminal_info") else None
+        if info is not None and getattr(info, "connected", True) is False:
+            raise RuntimeError("the MT5 terminal is not connected to its broker's server (internet down or the "
+                               "login lost): its candles would be stale")
 
     # symbols and timeframes
 
@@ -318,6 +334,7 @@ class MT5Provider(Provider):
         now_ms = int(now_ms if now_ms is not None else self.milliseconds())
         if since_ms >= now_ms:
             return []
+        self._check_connected()
 
         # Equal windows, so none is a sliver that could fall entirely inside a weekend.
         n_windows = math.ceil((now_ms - since_ms) / (CHUNK_BARS * tf_ms))
@@ -376,22 +393,36 @@ class MT5Provider(Provider):
 
     # diagnostics for `trading doctor`
 
-    def server_offset_hours(self, symbol: str, now_s: float | None = None) -> float | None:
-        """Broker clock minus UTC, read from the latest tick, to the nearest half hour.
+    def server_offset_hours(self, symbols: str | list[str], now_s: float | None = None, wait_s: float = 5.0,
+                            sleep: Callable[[float], None] = time.sleep) -> float | None:
+        """Broker clock minus UTC to the nearest half hour, read from a tick that arrives right now.
 
-        Only meaningful while the market trades: on a weekend the last tick is a day or more old.
-        Compare with configured_offset_hours() to catch a wrong `server_time` setting.
+        The last tick of a quiet or closed market is minutes or days old, and that age cannot be
+        told apart from a clock offset. So the ticks of `symbols` are watched for up to `wait_s`
+        seconds and the clock is read from one that changes. None: nothing ticked (market closed
+        or quiet), the clock cannot be checked now. Compare with configured_offset_hours().
         """
-        tick = self.mt5.symbol_info_tick(self._select(symbol))
-        if tick is None:
-            return None
-        now_s = time.time() if now_s is None else now_s
-        raw = (int(tick.time) - now_s) / 3600
-        offset = round(raw * 2) / 2
-        # a stale tick (weekend, quiet market) is hours or minutes off the half-hour grid: no reading
-        if abs(raw - offset) > 5 / 60 or not -12 <= offset <= 14:
-            return None
-        return offset
+        names = [self._select(s) for s in ([symbols] if isinstance(symbols, str) else symbols)]
+
+        def stamp(name: str) -> int | None:
+            tick = self.mt5.symbol_info_tick(name)
+            if tick is None:
+                return None
+            return int(getattr(tick, "time_msc", 0) or int(tick.time) * 1000)
+
+        first = {n: stamp(n) for n in names}
+        waited = 0.0
+        while waited < wait_s:
+            sleep(0.5)
+            waited += 0.5
+            for n in names:
+                ms = stamp(n)
+                if ms is not None and first[n] is not None and ms > first[n]:
+                    now = time.time() if now_s is None else now_s
+                    raw = (ms / 1000 - now) / 3600
+                    offset = round(raw * 2) / 2
+                    return offset if abs(raw - offset) <= 5 / 60 and -12 <= offset <= 14 else None
+        return None
 
     def configured_offset_hours(self, now_ms: int | None = None) -> float:
         """Broker clock minus UTC that the configured `server_time` implies right now."""

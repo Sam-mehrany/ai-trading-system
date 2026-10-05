@@ -75,10 +75,18 @@ class PaperBroker:
         st.closed.append(ClosedTrade(
             pos.symbol, pos.strategy_key, pos.entry_ts, bar.ts, pos.qty, pos.entry_price, px,
             pos.entry_fee + fee, pnl, ret, reason, pos.side, financing, conv if st.margin else 1.0,
+            pos.financing_rate if st.margin else 0.0,
         ))
         del st.positions[pos.symbol]
 
+    def _rate(self, symbol: str, side: int) -> float:
+        cost = self.costs[symbol]
+        return cost.financing_long if side > 0 else cost.financing_short
+
     def process_bar(self, st: SessionState, symbol: str, bar: Bar) -> None:
+        if st.margin and (held := st.positions.get(symbol)):
+            # the instrument's current swap rate (`trading watchlist` refreshes it), like the backtest uses
+            held.financing_rate = self._rate(symbol, held.side)
         orders = [o for o in st.pending if o.symbol == symbol]
         for o in sorted(orders, key=lambda o: o.is_entry):     # exits first
             st.pending.remove(o)
@@ -145,7 +153,7 @@ class PaperBroker:
             fee = qty * px * cost.fee * st.conv(o.symbol, bar.open)
             st.cash -= fee
             slip = side * (px / o.signal_price - 1) * 1e4 if o.signal_price else None
-        rate = (cost.financing_long if side > 0 else cost.financing_short) if st.margin else 0.0
+        rate = self._rate(o.symbol, side) if st.margin else 0.0
         st.fills.append(FillEvent(o, o.symbol, o.side, bar.ts, qty, px, fee, o.reason, slip))
         st.positions[o.symbol] = Position(o.symbol, o.strategy_key, qty, px, bar.ts, o.stop, o.target, fee,
                                           o.signal_id, side, rate, order=o)

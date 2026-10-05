@@ -11,9 +11,7 @@ ALTER TABLE sessions
     ADD COLUMN account_ccy  TEXT;                       -- margin accounts book P&L in this currency
 
 -- +1 long, -1 short
-ALTER TABLE positions       ADD COLUMN side SMALLINT NOT NULL DEFAULT 1,
-                            ADD COLUMN financing_rate NUMERIC NOT NULL DEFAULT 0;  -- annual, this side, + earned
+ALTER TABLE positions       ADD COLUMN side SMALLINT NOT NULL DEFAULT 1;
 ALTER TABLE session_trades  ADD COLUMN side SMALLINT NOT NULL DEFAULT 1,
-                            ADD COLUMN financing NUMERIC NOT NULL DEFAULT 0,       -- account currency, + earned
-                            ADD COLUMN fx_rate NUMERIC NOT NULL DEFAULT 1;         -- account value of 1 quote unit
+                            ADD COLUMN financing NUMERIC NOT NULL DEFAULT 0;   -- account currency, + earned
 ALTER TABLE backtest_trades ADD COLUMN side SMALLINT NOT NULL DEFAULT 1;

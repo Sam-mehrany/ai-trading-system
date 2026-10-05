@@ -29,7 +29,7 @@ class Position:
     entry_fee: float            # account currency
     signal_id: int | None = None
     side: int = 1               # +1 long, -1 short
-    financing_rate: float = 0.0  # margin: annual rate on the entry notional for this side (+ earned, - paid)
+    financing_rate: float = 0.0  # margin: current annual rate on the entry notional for this side (+ earned)
     order: Order | None = field(default=None, repr=False)   # entry order, if opened this step
 
 
@@ -84,6 +84,7 @@ class ClosedTrade:
     side: int = 1
     financing: float = 0.0      # margin accounts: earned (+) or paid (-) while holding
     fx_rate: float = 1.0        # account-currency value of one quote unit the P&L was converted at
+    financing_rate: float = 0.0  # annual rate the financing was computed with
 
 
 @dataclass
@@ -172,6 +173,7 @@ class SessionState:
 
         Brokers book swaps every night; booking them only at the exit would let months of carry
         land on one day, after the kill switch and the daily loss limit had looked at inflated equity.
+        The rate is the instrument's current one for the whole holding period, as in the backtest.
         """
         if not p.financing_rate or self.clock is None:
             return 0.0

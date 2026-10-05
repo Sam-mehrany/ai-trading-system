@@ -138,8 +138,8 @@ set the chart timezone to UTC, Strategy Tester → List of trades → Export.
 - **Data:** `exchange: mt5` reads candles from a MetaTrader 5 terminal on this PC: install it,
   open a free demo account (File > Open an Account > MetaQuotes-Demo, or any broker's demo) and keep
   it running. Brokers stamp bars in their server time; `mt5.server_time` (usually `NY+7`) converts
-  them to UTC, so daily bars close at 17:00 New York, and `doctor` checks the setting against the
-  terminal while the market is open. `exchange: oanda` uses OANDA's v20 REST API instead
+  them to UTC, so daily bars close at 17:00 New York. `doctor` checks the setting against a tick
+  that arrives while it watches (market hours; on a weekend it says it cannot check). `exchange: oanda` uses OANDA's v20 REST API instead
   (`OANDA_API_TOKEN` and `OANDA_ACCOUNT_ID` in `.env`). Only market data is read; no orders are sent.
 - **Shorts:** a strategy's short side is the same strategy run on the inverted pair (selling
   EUR/USD is buying USD/EUR), so every builtin and translated strategy can short without code
@@ -150,15 +150,21 @@ set the chart timezone to UTC, Strategy Tester → List of trades → Export.
   open P&L. Positions are sized to the stop as usual, up to `max_position_frac` x equity each and
   `max_leverage` x equity together. P&L in another currency (USD/JPY) is converted at the pair's
   own price; crosses without the account currency (EUR/GBP) are refused for now. Overnight
-  financing (swap rates from the broker) accrues in equity every bar, is booked to the balance when
-  the position closes, and is part of the backtest too. Correlation limits know the direction: long
-  EUR/USD plus short USD/CHF is one bet on the dollar. Reconciliation recomputes every closed trade
-  from its two fills and checks the conversion rate against the pair's price.
-- **Weekends and gaps:** a pair that opens an hour after the others (gold on Sunday) is noted in the
-  journal, and only a lag of 3 real bars is alerted. Crypto trades around the clock, so there any
-  missing bar is alerted as before. While the market is closed the runner checks every 15 minutes.
-  If the MetaTrader terminal is closed or restarted, the runner reconnects; if that fails it raises
-  an error instead of mistaking the outage for a quiet market.
+  financing accrues in equity every bar and is booked to the balance when the position closes. It
+  uses the instrument's current swap rate (`trading -m forex watchlist` refreshes it) for the whole
+  holding period, exactly as the backtest and the outcome tracker do. Correlation limits know the
+  direction: long EUR/USD plus short USD/CHF is one bet on the dollar. Reconciliation recomputes
+  every closed trade from its two fills: price move, conversion rate (from the exit's mid price),
+  fees and financing (from its rate and the days held).
+- **Weekends and gaps:** instruments keep slightly different hours (gold pauses an hour a day and
+  opens an hour after the pairs on Sunday). A symbol missing the newest bar is noted in the
+  journal; only a lag of 3 bars and more than 2 hours is alerted, counted in bars most of the
+  watchlist has, so weekends are not lags. Crypto trades around the clock, so there any missing bar
+  is alerted as before. While the market is closed the runner checks every 15 minutes.
+- **Outages:** if the MetaTrader terminal is closed or restarted, the provider reconnects once. If
+  that fails, or the terminal has lost its broker connection, or most of a market's symbols cannot
+  be fetched, `paper run` alerts (once per outage) and keeps polling; it never mistakes an outage
+  for a closed market.
 - **Costs:** usually no commission; the spread is measured with `measure-spreads`. The `costs:`
   block of the market overrides the backtest defaults (no market-impact term: forex volume is a
   tick count).
@@ -172,7 +178,8 @@ set the chart timezone to UTC, Strategy Tester → List of trades → Export.
 ```
 
 Validating on today's top 20 coins tests the coins that survived. `universe build` downloads
-Binance's public archive (data.binance.vision, no key), ranks every USDT pair that ever traded,
+Binance's public archive (data.binance.vision, no key; if that host is blocked, the same files come
+from its S3 bucket), ranks every USDT pair that ever traded,
 delisted ones included, by the previous month's quote volume, and stores each month's top N
 (`watchlist_size`, minus `exclude`) plus their candles. `--universe pit` then validates on every
 coin that was in the universe at the time, entering only while it was a member (open trades run
@@ -182,10 +189,13 @@ their course).
   and coins that traded like a stablecoin (BUSD, PAX, UST ...) the month before, get no slot.
 - The portfolio metrics (drawdown, Sharpe) count a coin only while it was tradable, so the many
   coins outside the universe don't flatten them.
-- Reused tickers and redenominations (old LUNA -> new LUNA, BNX x0.01) are split into separate
-  histories, so no trade books the jump between two different assets.
+- Reused tickers and redenominations (old LUNA -> new LUNA, BNX x0.01) are treated as different
+  assets: ranked on their own volume (`LUNA/USDT#2` in `universe show`) and validated as separate
+  histories, so no trade books the jump between them and new LUNA does not inherit old LUNA's
+  crash volume.
 - Validation stops where the ranking ends (the archive publishes whole months); rebuild monthly.
-- `paper start` shows which universe each verdict came from.
+- `paper start` shows which universe each verdict came from and notes where the other universe's
+  newest verdict disagrees; `paper start --universe pit` trades only on point-in-time verdicts.
 - The first build downloads a few GB of monthly files into `data_cache/binance_vision` (reruns
   reuse them) and also extends the stored history of today's coins back to `--since`.
   Point-in-time validation covers 200+ coins: prefer `-t 1d` or `-t 4h`; 1h needs several GB of RAM.

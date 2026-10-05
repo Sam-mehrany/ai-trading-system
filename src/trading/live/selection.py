@@ -62,7 +62,11 @@ def pooled_edge(oos: dict, holdout: dict) -> tuple[float | None, int]:
     return (sum(a * n for a, n in parts) / n if n else None), n
 
 
-def latest_verdicts(exchange: str, timeframe: str) -> dict[str, StrategySpec]:
+UNIVERSES = {"current": "current watchlist", "pit": "point-in-time universe"}
+
+
+def latest_verdicts(exchange: str, timeframe: str, universe: str | None = None) -> dict[str, StrategySpec]:
+    """Newest verdict per strategy; `universe` ("current" / "pit") keeps only runs on that universe."""
     with db.pool().connection() as conn:
         rows = conn.execute(
             """SELECT DISTINCT ON (s.key) s.key, s.source, v.port_id, p.code_hash, v.run_id, v.passed,
@@ -73,8 +77,9 @@ def latest_verdicts(exchange: str, timeframe: str) -> dict[str, StrategySpec]:
                JOIN strategy_ports p ON p.id = v.port_id
                JOIN strategies s ON s.id = p.strategy_id
                WHERE r.exchange = %s AND r.timeframe = %s AND s.key IS NOT NULL AND s.key <> 'buy_hold'
+                 AND (%s::text IS NULL OR coalesce(r.config->>'universe', 'current') = %s::text)
                ORDER BY s.key, r.created_at DESC, r.id DESC""",
-            (exchange, timeframe),
+            (exchange, timeframe, universe, universe),
         ).fetchall()
     out = {}
     for key, source, port_id, code_hash, run_id, passed, oos, holdout, params, stop_atr, shorts, universe in rows:
@@ -93,13 +98,19 @@ def stale(spec: StrategySpec) -> bool:
 
 
 def select(exchange: str, timeframe: str, keys: list[str] | None = None, allow_unvalidated: bool = False,
-           stop_atr: float | None = None, allow_short: bool | None = None) -> tuple[list[StrategySpec], list[str]]:
+           stop_atr: float | None = None, allow_short: bool | None = None,
+           universe: str | None = None) -> tuple[list[StrategySpec], list[str]]:
     """Strategies for a new session, plus human-readable notes on what was left out and why.
 
     stop_atr / allow_short: how the session trades. A verdict reached with a different protective
     stop, or with / without the short side, judged other trades than the session would make.
+    universe: use only verdicts from runs on that universe; None: the newest run of either, with a
+    note where the other universe's newest verdict disagrees.
     """
-    verdicts = latest_verdicts(exchange, timeframe)
+    if universe is not None and universe not in UNIVERSES:
+        raise ValueError(f"universe must be one of {sorted(UNIVERSES)}, not {universe!r}")
+    verdicts = latest_verdicts(exchange, timeframe, universe)
+    others = {} if universe else {u: latest_verdicts(exchange, timeframe, u) for u in UNIVERSES}
     notes, chosen = [], []
     for key in keys or sorted(verdicts):
         spec = verdicts.get(key)
@@ -125,6 +136,12 @@ def select(exchange: str, timeframe: str, keys: list[str] | None = None, allow_u
             continue
         if problem:
             notes.append(f"{key}: INCLUDED anyway (--allow-unvalidated): {problem}")
+        for u, theirs in others.items():
+            other = theirs.get(key)
+            if u != (spec.universe or "current") and other is not None and other.passed != spec.passed:
+                notes.append(f"{key}: run {other.run_id} on the {UNIVERSES[u]} {'passed' if other.passed else 'failed'} "
+                             f"it; using the newer run {spec.run_id} on the {UNIVERSES[spec.universe or 'current']} "
+                             f"(--universe {u} to use that one)")
         chosen.append(spec)
     return chosen, notes
 

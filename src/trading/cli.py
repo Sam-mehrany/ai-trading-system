@@ -50,9 +50,12 @@ def _market_check(s) -> list[tuple[str, bool, str]]:
     except Exception as e:
         return [(name, False, str(e)[:200])]
     if m.exchange == "mt5":
-        have, want = src.server_offset_hours(probe), src.configured_offset_hours()
+        try:
+            have, want = src.server_offset_hours(m.watchlist or [probe]), src.configured_offset_hours()
+        except Exception as e:
+            return out + [("MT5 server clock", False, str(e)[:200])]
         if have is None:
-            out.append(("MT5 server clock", True, "no recent tick (market closed?): cannot check now"))
+            out.append(("MT5 server clock", True, "no tick arriving (market closed or quiet): cannot check now"))
         else:
             ok = abs(have - want) < 0.5
             out.append(("MT5 server clock", ok, f"broker clock is UTC{have:+g}, settings give UTC{want:+g}"
@@ -285,6 +288,8 @@ def universe_build(
         raise _fail(e) from None
     console.print(f"{res['months_ranked']} months ranked; {res['members']} symbols were ever in the top "
                   f"{top or m.watchlist_size} ({res['symbols_listed']} listed); {res['candles_stored']} candles stored.")
+    console.print(f"[dim]Today's coins now have stored history from {since} as well: `trading validate` on the "
+                  f"current watchlist uses all stored history, so its timeline may have grown too.[/]")
     if res["import_failed"]:
         console.print(f"[yellow]Candle import failed for {', '.join(res['import_failed'])}: rerun to retry.[/]")
     console.print("Validate on it with: [bold]trading validate -t 1d --universe pit[/]")
@@ -536,8 +541,8 @@ def _print_specs(specs, notes) -> None:
                       str(sp.n_trades), _fmt(sp.avg_gross_bps))
     console.print(table)
     if any(sp.universe == "current" for sp in specs) and any(sp.universe == "pit" for sp in specs):
-        console.print("[yellow]These verdicts come from different universes: the newest run per strategy is "
-                      "used. Rerun validation for all of them on one universe to compare like with like.[/]")
+        console.print("[yellow]These verdicts come from different universes (the newest run per strategy). "
+                      "`--universe pit` or `--universe current` picks one.[/]")
 
 
 def _print_summary(session_id: int) -> None:
@@ -577,6 +582,9 @@ def paper_start(
     symbol: list[str] = typer.Option(None, "--symbol", help="Repeatable; default: the active watchlist"),
     name: str = typer.Option(None, "--name"),
     setting: list[str] = typer.Option(None, "--set", help="Override a paper setting, e.g. --set risk_per_trade=0.005"),
+    universe: str = typer.Option(None, "--universe",
+                                 help="Trade on verdicts from runs on this universe only: pit or current "
+                                      "(default: each strategy's newest run)"),
 ) -> None:
     """Create a paper session. It trades from the next candle close on; `trading paper run` drives it."""
     from trading.live.runner import start_session
@@ -585,7 +593,7 @@ def paper_start(
     _require_schema()
     try:
         sid, specs, notes = start_session(timeframe, budget, strategy or None, allow_unvalidated, symbol or None,
-                                          name, _settings_overrides(setting))
+                                          name, _settings_overrides(setting), universe=universe)
     except ValueError as e:
         raise _fail(e) from None
     _print_specs(specs, notes)
@@ -627,6 +635,7 @@ def paper_replay(
     name: str = typer.Option(None, "--name"),
     setting: list[str] = typer.Option(None, "--set"),
     llm: bool = typer.Option(False, "--llm", help="Ask the LLM reviewer about every trade (slow)"),
+    universe: str = typer.Option(None, "--universe", help="pit or current: verdicts from that universe only"),
 ) -> None:
     """Run a paper session over stored history, through the same code as live trading."""
     from trading.live.runner import replay
@@ -634,7 +643,8 @@ def paper_replay(
     _require_schema()
     try:
         sid, rep, notes = replay(timeframe, _utc(start), _utc(end) if end else None, budget, strategy or None,
-                                 allow_unvalidated, symbol or None, name, _settings_overrides(setting), use_llm=llm)
+                                 allow_unvalidated, symbol or None, name, _settings_overrides(setting), use_llm=llm,
+                                 universe=universe)
     except ValueError as e:
         raise _fail(e) from None
     for n in notes:
