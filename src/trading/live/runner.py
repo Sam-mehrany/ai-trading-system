@@ -134,19 +134,26 @@ def horizon(frames: dict[str, pd.DataFrame], now: pd.Timestamp, step: pd.Timedel
     return newest, lagging, wait
 
 
+def forex_weekend(ts: pd.Timestamp) -> bool:
+    """Friday 21:00 to Sunday 22:00 UTC: closed in winter and summer time alike."""
+    ts = ts.tz_convert("UTC")
+    hour = ts.dayofweek * 24 + ts.hour             # hours since Monday 00:00
+    return 4 * 24 + 21 <= hour < 6 * 24 + 22
+
+
 def lag_kind(sess: SessionInfo, frames: dict[str, pd.DataFrame], lagging: list[str], until: pd.Timestamp) -> str:
     """Journal kind for symbols missing the newest bar: "error" is alerted, "data" only recorded.
 
     Crypto trades around the clock, so any missing bar is an error. Forex instruments keep
     slightly different hours (gold pauses an hour a day and opens an hour after the pairs on
-    Sunday), so a short lag is normal there. It is counted in bars that most symbols have, so
-    neither the weekend nor a 24/7 instrument in the watchlist turns into a lag of many bars.
+    Sunday), so a short lag is normal there. Bars of the forex weekend (a 24/7 instrument in the
+    watchlist has them) do not count as a lag.
     """
     if asset_class(sess) == "crypto":
         return "error"
     start = min(frames[sym].index[-1] for sym in lagging)
-    seen = Counter(t for df in frames.values() for t in df.index[(df.index > start) & (df.index <= until)])
-    bars = [t for t, n in seen.items() if 2 * n >= len(frames)]
+    bars = sorted({t for df in frames.values() for t in df.index[(df.index > start) & (df.index <= until)]
+                   if not forex_weekend(t)})
     behind = max(sum(t > frames[sym].index[-1] for t in bars) for sym in lagging)
     late = behind >= LAG_ERROR_BARS and behind * bar_delta(sess.timeframe) > LAG_TOLERANCE
     return "error" if late else "data"
@@ -303,30 +310,32 @@ def _cycle(session_ids: list[int] | None, providers: Providers | None, once: boo
             due.append(sess)
     if once and not due:
         log.info("%s: no new closed bar yet.", f"{len(ids)} session(s)" if ids else "No runnable sessions")
-    unsynced: set[tuple[str, str]] = set()        # (exchange, timeframe) whose data could not be fetched now
+    unsynced: set[int] = set()                    # sessions whose data could not be fetched this poll
     if providers is not None:
         for (ex, tf), syms in _symbols_by_market(due).items():
+            here = [s for s in due if (s.exchange, s.timeframe) == (ex, tf)]
             try:
                 source = providers.get(ex)
             except Exception as e:
                 log.exception("no data provider for %s", ex)
-                unsynced.add((ex, tf))
+                unsynced |= {s.id for s in here}
                 if ("provider", ex) not in failing:
                     alerts.send(f"Paper runner: cannot reach {ex}: {str(e)[:300]}")
                     failing.add(("provider", ex))
                 continue
             failing.discard(("provider", ex))
-            errors = sync(source, tf, syms)
+            errors = sync(source, tf, syms) or []
+            failed = {e.split(":", 1)[0] for e in errors}
             # one symbol's hiccup is retried quietly (a persistent gap is alerted as a lagging symbol);
-            # most of a market failing at once is an outage, e.g. the MetaTrader terminal is down
-            if errors and len(errors) * 2 >= len(syms):
-                unsynced.add((ex, tf))
-                if ("sync", ex, tf) not in failing:
-                    alerts.send(f"Paper runner: {ex} {tf} data could not be fetched for {len(errors)} of "
-                                f"{len(syms)} symbols; sessions wait for it. {errors[0]}")
-                    failing.add(("sync", ex, tf))
-            else:
-                failing.discard(("sync", ex, tf))
+            # most of a session's symbols failing at once is an outage, e.g. the MetaTrader terminal is down
+            hit = [s for s in here if 2 * len(failed & set(s.symbols)) >= len(s.symbols) and failed & set(s.symbols)]
+            unsynced |= {s.id for s in hit}
+            if hit and ("sync", ex, tf) not in failing:
+                alerts.send(f"Paper runner: {ex} {tf} data could not be fetched for {len(errors)} of "
+                            f"{len(syms)} symbols; sessions wait for it. {errors[0]}")
+                failing.add(("sync", ex, tf))
+            elif not errors:
+                failing.discard(("sync", ex, tf))             # the outage is over only when everything synced
     for sess in due:
         try:
             rep = advance(sess.id)
@@ -340,7 +349,7 @@ def _cycle(session_ids: list[int] | None, providers: Providers | None, once: boo
         if rep.waiting:
             log.info("session %s: %s", sess.id, rep.waiting)
             newest = _newest(sess)
-            if rep.waiting == "no new bar" and (sess.exchange, sess.timeframe) not in unsynced and \
+            if rep.waiting == "no new bar" and sess.id not in unsynced and \
                     newest is not None and now >= newest + 3 * bar_delta(sess.timeframe):
                 quiet[sess.id] = now + CLOSED_BACKOFF     # market closed (weekend, holiday): ask less often
             continue

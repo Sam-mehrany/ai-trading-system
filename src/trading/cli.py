@@ -32,7 +32,7 @@ def _main(
         get_settings()
     except ValueError as e:      # pydantic's ValidationError is one
         msg = "; ".join(err["msg"] for err in e.errors()) if hasattr(e, "errors") else str(e)
-        console.print(f"[red]config/settings.yaml: {msg}[/]")
+        console.print(f"[red]{msg if 'not valid YAML' in msg else 'config/settings.yaml: ' + msg}[/]")
         raise typer.Exit(1) from None
     setup_logging()
 

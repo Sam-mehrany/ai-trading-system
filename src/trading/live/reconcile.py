@@ -123,7 +123,8 @@ def compare_margin(budget: Decimal, cash: Decimal, fills: list[tuple], positions
         expected = side * qty * (exit_px - entry_px) * rate - fees + financing
         if abs(expected - pnl) > tol:
             problems.append(f"{name}: P&L {pnl:.6f} but its fills imply {expected:.6f}")
-        days = Decimal(repr((exit_ts - entry_ts).total_seconds() / 86400))
+        # from instants: the database may hand back local times, and a DST change is not an hour held
+        days = Decimal(repr((exit_ts.timestamp() - entry_ts.timestamp()) / 86400))
         want_fin = qty * entry_px * fin_rate * days / 365 * rate
         if abs(want_fin - financing) > tol:
             problems.append(f"{name}: financing {financing:.6f} but {fin_rate} a year over {days:.4f} days "

@@ -685,7 +685,8 @@ def test_newest_candle_of_a_session(pg):
 def test_lagging_symbol_is_data_below_three_bars_and_an_error_from_three(pg):
     frames = fx_frames(n=300, seed=110)
     idx = frames["EUR/USD"].index
-    k = 249
+    # bars on weekdays: the forex weekend is closed, a symbol is not "behind" over it
+    k = next(i for i in range(249, 290) if not any(runner.forex_weekend(idx[i + j]) for j in range(4)))
     sid = store.create("paper", "fx_lag", TF, 10_000, CFG, specs(["ema_cross"]), PAIRS, "lag", idx[k], "margin",
                        "USD")
     store_candles(frames, "fx_lag", upto=idx[k])

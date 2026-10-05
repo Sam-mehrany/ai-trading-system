@@ -208,9 +208,16 @@ def test_legacy_single_market_block_becomes_crypto(tmp_path, fresh_settings):
     assert s.market_for_exchange("kraken") is s.market
 
 
-def test_explicit_markets_win_over_a_leftover_legacy_block(tmp_path, fresh_settings):
-    s = get_settings(yaml_file(tmp_path, "market: {exchange: kraken}\nmarkets:\n  crypto: {exchange: okx}\n"))
-    assert list(s.markets) == ["crypto"] and s.market.exchange == "okx"
+def test_both_the_old_and_the_new_market_blocks_is_an_error(tmp_path, fresh_settings):
+    # a merge of an edited old file with the new one: silently dropping `market:` would lose the edits
+    with pytest.raises(ValueError, match=r"both the old `market:` block and the new `markets:` block"):
+        get_settings(yaml_file(tmp_path, "market: {exchange: kraken}\nmarkets:\n  crypto: {exchange: okx}\n"))
+
+
+def test_invalid_yaml_names_the_file(tmp_path, fresh_settings):
+    path = yaml_file(tmp_path, "markets:\n<<<<<<< Updated upstream\n  crypto: {}\n=======\n")
+    with pytest.raises(ValueError, match="is not valid YAML"):
+        get_settings(path)
 
 
 def test_defaults_without_a_settings_file(tmp_path, fresh_settings):

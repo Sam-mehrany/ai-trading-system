@@ -131,8 +131,11 @@ class Settings(BaseModel):
     def _legacy_single_market(cls, data):
         """Before forex there was one `market:` block; it becomes the market named crypto."""
         if isinstance(data, dict) and isinstance(data.get("market"), dict):
+            if "markets" in data:
+                raise ValueError("it has both the old `market:` block and the new `markets:` block (a merge of "
+                                 "an edited old file?): move your edits into markets.crypto and delete `market:`")
             data = dict(data)
-            data.setdefault("markets", {"crypto": data.pop("market")})
+            data["markets"] = {"crypto": data.pop("market")}
         return data
 
     @model_validator(mode="after")
@@ -178,8 +181,11 @@ class Settings(BaseModel):
 @lru_cache
 def get_settings(path: Path | None = None) -> Settings:
     load_dotenv(ROOT / ".env")
-    path = path or ROOT / "config" / "settings.yaml"
-    raw = (yaml.safe_load(path.read_text(encoding="utf-8")) if path.exists() else {}) or {}
+    path = path or Path(os.getenv("TRADING_SETTINGS") or ROOT / "config" / "settings.yaml")
+    try:
+        raw = (yaml.safe_load(path.read_text(encoding="utf-8")) if path.exists() else {}) or {}
+    except yaml.YAMLError as e:              # e.g. merge conflict markers left after a `git pull`
+        raise ValueError(f"{path} is not valid YAML: {e}") from None
     if os.getenv("TRADING_MARKET"):                      # set by `trading --market ...`
         raw = {**raw, "active_market": os.environ["TRADING_MARKET"]}
     return Settings.model_validate(raw)

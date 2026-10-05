@@ -45,6 +45,7 @@ TIMEFRAMES = {
 CHUNK_BARS = 50_000
 SETTLE_MS = 10_000            # a bar counts as closed this long after its end: its last ticks may still arrive
 IPC_ERROR = -10000            # last_error codes -10001..-10005: the terminal is not reachable (not "no data")
+DOWN_COOLDOWN_S = 120         # after a failed reconnect, fail fast this long instead of reconnecting per call
 
 # SYMBOL_SWAP_MODE_*: the unit of symbol_info().swap_long / swap_short.
 SWAP_DISABLED = 0
@@ -197,6 +198,7 @@ class MT5Provider(Provider):
             kwargs["path"] = cfg.mt5.terminal_path
         kwargs.update(_login_from_env())
         self._init_kwargs = kwargs
+        self._down: tuple[float, str] | None = None     # (until, why): a reconnect failed recently
         if not self.mt5.initialize(**kwargs):
             where = f" at {cfg.mt5.terminal_path}" if cfg.mt5.terminal_path else ""
             raise RuntimeError(
@@ -214,6 +216,8 @@ class MT5Provider(Provider):
 
     def _rates(self, name: str, tf: int, server_start: int, server_end: int):
         """copy_rates_range, reconnecting once if the terminal went away (restarted, closed, logged out)."""
+        if self._down and time.monotonic() < self._down[0]:
+            raise RuntimeError(self._down[1])
         rates = self.mt5.copy_rates_range(name, tf, server_start, server_end)
         if rates is None and self._ipc_error():
             lost = self.mt5.last_error()
@@ -223,7 +227,10 @@ class MT5Provider(Provider):
             # any failure from here on is an outage, never "no data": raise, so nothing is marked as the
             # end of the history and the runner alerts instead of waiting as if the market were closed
             if not self.mt5.initialize(**self._init_kwargs):
-                raise RuntimeError(f"MT5 terminal unreachable ({lost}); reconnecting failed: {self.mt5.last_error()}")
+                why = f"MT5 terminal unreachable ({lost}); reconnecting failed: {self.mt5.last_error()}"
+                self._down = (time.monotonic() + DOWN_COOLDOWN_S, why)
+                raise RuntimeError(why)
+            self._down = None
             self._selected.clear()
             if not self._select_name(name):
                 raise RuntimeError(f"MT5 reconnected, but {name} cannot be selected: {self.mt5.last_error()}")
@@ -399,8 +406,10 @@ class MT5Provider(Provider):
 
         The last tick of a quiet or closed market is minutes or days old, and that age cannot be
         told apart from a clock offset. So the ticks of `symbols` are watched for up to `wait_s`
-        seconds and the clock is read from one that changes. None: nothing ticked (market closed
-        or quiet), the clock cannot be checked now. Compare with configured_offset_hours().
+        seconds and the clock is read from a symbol whose tick advanced twice: a live market keeps
+        ticking, while a terminal filling in a stale quote (after starting, or adding a symbol)
+        changes it once. None: nothing is ticking (market closed or quiet), the clock cannot be
+        checked now. Compare with configured_offset_hours().
         """
         names = [self._select(s) for s in ([symbols] if isinstance(symbols, str) else symbols)]
 
@@ -410,18 +419,23 @@ class MT5Provider(Provider):
                 return None
             return int(getattr(tick, "time_msc", 0) or int(tick.time) * 1000)
 
-        first = {n: stamp(n) for n in names}
+        last = {n: stamp(n) for n in names}
+        advances = dict.fromkeys(names, 0)
         waited = 0.0
         while waited < wait_s:
             sleep(0.5)
             waited += 0.5
             for n in names:
                 ms = stamp(n)
-                if ms is not None and first[n] is not None and ms > first[n]:
-                    now = time.time() if now_s is None else now_s
-                    raw = (ms / 1000 - now) / 3600
-                    offset = round(raw * 2) / 2
-                    return offset if abs(raw - offset) <= 5 / 60 and -12 <= offset <= 14 else None
+                if ms and last[n] and ms > last[n]:
+                    advances[n] += 1
+                    if advances[n] >= 2:
+                        now = time.time() if now_s is None else now_s
+                        raw = (ms / 1000 - now) / 3600
+                        offset = round(raw * 2) / 2
+                        return offset if abs(raw - offset) <= 5 / 60 and -12 <= offset <= 14 else None
+                if ms:
+                    last[n] = ms
         return None
 
     def configured_offset_hours(self, now_ms: int | None = None) -> float:

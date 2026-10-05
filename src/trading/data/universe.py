@@ -163,12 +163,17 @@ def segment_key(symbol: str, k: int) -> str:
 def break_starts(times: Sequence, opens: Sequence[float], closes: Sequence[float], day) -> list[int]:
     """Indexes where a different asset starts (see BREAK_GAP_DAYS): a long pause plus a big jump.
     `day` is one day in the unit of `times` (86_400_000 for milliseconds, a Timedelta for timestamps)."""
-    out = []
-    for i in range(1, len(times)):
-        ratio = opens[i] / closes[i - 1] if closes[i - 1] else 1.0
-        if times[i] - times[i - 1] > BREAK_GAP_DAYS * day and not 1 / BREAK_RATIO <= ratio <= BREAK_RATIO:
-            out.append(i)
-    return out
+    if len(times) < 2:
+        return []
+    if isinstance(times, pd.DatetimeIndex):                     # elapsed days, whatever the index's resolution
+        t, day = np.asarray((times - times[0]) / pd.Timedelta(day), dtype=float), 1.0
+    else:
+        t = np.asarray(times, dtype=float)
+    opens, closes = np.asarray(opens, dtype=float), np.asarray(closes, dtype=float)
+    prev = closes[:-1]
+    ratio = np.divide(opens[1:], prev, out=np.ones_like(prev), where=prev != 0)
+    jump = (ratio < 1 / BREAK_RATIO) | (ratio > BREAK_RATIO)
+    return (np.flatnonzero((np.diff(t) > BREAK_GAP_DAYS * day) & jump) + 1).tolist()
 
 
 # ---------------------------------------------------------------- storage

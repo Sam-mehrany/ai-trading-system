@@ -158,8 +158,8 @@ set the chart timezone to UTC, Strategy Tester → List of trades → Export.
   fees and financing (from its rate and the days held).
 - **Weekends and gaps:** instruments keep slightly different hours (gold pauses an hour a day and
   opens an hour after the pairs on Sunday). A symbol missing the newest bar is noted in the
-  journal; only a lag of 3 bars and more than 2 hours is alerted, counted in bars most of the
-  watchlist has, so weekends are not lags. Crypto trades around the clock, so there any missing bar
+  journal; only a lag of 3 bars and more than 2 hours is alerted. Bars in the forex weekend
+  (Friday 21:00 to Sunday 22:00 UTC, e.g. of a 24/7 CFD in the watchlist) never count as a lag. Crypto trades around the clock, so there any missing bar
   is alerted as before. While the market is closed the runner checks every 15 minutes.
 - **Outages:** if the MetaTrader terminal is closed or restarted, the provider reconnects once. If
   that fails, or the terminal has lost its broker connection, or most of a market's symbols cannot
@@ -222,6 +222,11 @@ Results land in `validation_runs`, `backtests`, `backtest_trades` and `strategy_
 quote / account currency, account type, watchlist size or explicit symbols, cost and paper overrides;
 shared timeframes, history length, validation criteria, paper defaults and the LLM model. Secrets live
 in `.env`. An older file with a single `market:` block still works (it becomes the crypto market).
+
+Upgrading: if you edited the old `market:` block, `git pull` may report a conflict in
+`config/settings.yaml`. Either keep your old file as it is (crypto only), or take the new file and
+copy your edits into `markets.crypto`. A file with both blocks, or with leftover conflict markers,
+is refused with a message saying so.
 
 Market data is public (or a demo account's) and paper sessions fill against candles, so **no
 exchange API keys are needed**. If a real exchange adapter is added later, use testnet / paper keys only.

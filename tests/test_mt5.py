@@ -461,6 +461,7 @@ def test_last_price_and_clock_diagnostics():
     now_s = utc_ms(2024, 1, 16, 12) / 1000
     server_now = now_s + 2 * 3600                                  # NY+7 in winter: UTC+2
     ticks = iter([SimpleNamespace(bid=1.0999, ask=1.1001, time=int(server_now - 1), time_msc=int(server_now * 1000) - 900),
+                  SimpleNamespace(bid=1.1000, ask=1.1002, time=int(server_now), time_msc=int(server_now * 1000) - 400),
                   SimpleNamespace(bid=1.1000, ask=1.1002, time=int(server_now), time_msc=int(server_now * 1000) + 100)])
     mt5 = fake_mt5()
     mt5.symbol_info_tick = lambda name: next(ticks)
@@ -487,11 +488,22 @@ def test_a_tick_that_does_not_move_never_gives_a_clock_reading(age_s):
     assert sum(waits) == 5.0                                       # watched for a few seconds, then gave up
 
 
+def test_a_stale_quote_filled_in_once_is_not_a_live_tick():
+    # Saturday: the terminal starts with an empty quote, then shows Friday's close: one change, not a market
+    now_s = utc_ms(2024, 1, 13, 12) / 1000
+    friday_close = int((utc_ms(2024, 1, 12, 21, 59) + 50_000 + 2 * 3_600_000))
+    seq = iter([0, friday_close] + [friday_close] * 20)
+    mt5 = fake_mt5()
+    mt5.symbol_info_tick = lambda name: SimpleNamespace(bid=1.1, ask=1.1002, time=0, time_msc=next(seq))
+    assert make(mt5).server_offset_hours("EUR/USD", now_s=now_s, sleep=lambda s: None) is None
+
+
 def test_the_clock_is_read_from_whichever_symbol_ticks():
     now_s = utc_ms(2024, 7, 16, 3) / 1000
     server_now = now_s + 3 * 3600                                  # NY+7 in summer: UTC+3
     quiet = SimpleNamespace(bid=1.0, ask=1.0002, time=int(server_now - 1800), time_msc=int((server_now - 1800) * 1000))
-    seq = iter([int(server_now * 1000) - 2000, int(server_now * 1000) - 2000, int(server_now * 1000)])
+    seq = iter([int(server_now * 1000) - 2000, int(server_now * 1000) - 2000, int(server_now * 1000) - 900,
+                int(server_now * 1000)])
     mt5 = fake_mt5(known=("EURUSD", "AUDUSD"))
     mt5.symbol_info_tick = lambda name: quiet if name == "EURUSD" else SimpleNamespace(
         bid=0.66, ask=0.6601, time=0, time_msc=next(seq))

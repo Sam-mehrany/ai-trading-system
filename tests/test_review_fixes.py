@@ -246,3 +246,116 @@ def test_archive_falls_back_to_the_bucket_when_its_host_is_blocked(tmp_path):
     with pytest.raises(ba.ArchiveError, match="503"):
         ba.download_month(httpx.Client(transport=httpx.MockTransport(down)), "BTCUSDT", "1d", "2021-01",
                           tmp_path / "third", sleep=lambda s: None)
+
+
+# ---------------------------------------------------------------- third review round
+
+def test_reconcile_counts_days_held_across_a_dst_change_in_real_time():
+    from datetime import datetime
+    from decimal import Decimal as D
+    from zoneinfo import ZoneInfo
+
+    from trading.live import reconcile
+
+    berlin = ZoneInfo("Europe/Berlin")              # a database whose TimeZone is local time
+    entry, exit_ = datetime(2024, 3, 29, 9, tzinfo=berlin), datetime(2024, 4, 1, 9, tzinfo=berlin)
+    days = (exit_.timestamp() - entry.timestamp()) / 86400
+    assert days == pytest.approx(2.9583333, rel=1e-6)   # 71 hours, not the 72 of the wall clock
+    qty, px_in, px_out, rate, fin_rate = D(1000), D("1.08"), D("1.09"), D(1), D("-0.02")
+    financing = D(repr(float(qty * px_in * fin_rate) * days / 365))
+    pnl = qty * (px_out - px_in) * rate + financing
+    fills = [("EUR/USD", "buy", qty, px_in, D(0), entry, D(0)), ("EUR/USD", "sell", qty, px_out, D(0), exit_, D(0))]
+    trades = [("EUR/USD", 1, qty, entry, exit_, px_in, px_out, D(0), financing, pnl, rate, fin_rate)]
+    cash = D(10_000) + pnl
+    assert reconcile.compare_margin(D(10_000), cash, fills, [], trades, cash, "USD") == []
+
+
+@pytest.mark.parametrize("unit", ["s", "us", "ns"])
+def test_break_detection_does_not_depend_on_the_index_resolution(unit):
+    idx = pd.date_range("2022-05-01", periods=6, freq="1D", tz=UTC).as_unit(unit)
+    idx = idx[:3].append(idx[3:] + pd.Timedelta(days=18))
+    opens = closes = np.r_[[5e-5] * 3, [8.0] * 3]
+    assert uni.break_starts(idx, opens, closes, pd.Timedelta(days=1)) == [3]
+    ms = (idx.as_unit("ms").asi8).tolist()
+    assert uni.break_starts(ms, opens, closes, 86_400_000) == [3]
+    big = pd.date_range("2018-01-01", periods=70_000, freq="1h", tz=UTC)
+    import time
+    t0 = time.perf_counter()
+    assert uni.break_starts(big, np.ones(len(big)), np.ones(len(big)), pd.Timedelta(days=1)) == []
+    assert time.perf_counter() - t0 < 0.5                      # vectorised: a few ms
+
+
+def test_two_pairs_and_a_24_7_instrument_over_the_weekend_is_not_a_lag(monkeypatch):
+    monkeypatch.setattr(runner, "asset_class", lambda sess: "forex")
+    frames = _frames({"EUR/USD": "2024-01-12 21:00"})
+    weekend = pd.date_range("2024-01-12 18:00", "2024-01-14 20:00", freq="1h", tz=UTC)
+    frames["BTC/USD"] = pd.DataFrame({"close": 1.0}, index=weekend)
+    for until in ("2024-01-13 03:00", "2024-01-13 15:00", "2024-01-14 20:00"):
+        assert runner.lag_kind(_Sess, frames, ["EUR/USD"], pd.Timestamp(until, tz=UTC)) == "data"
+
+
+def test_most_symbols_stuck_mid_week_is_an_error(monkeypatch):
+    monkeypatch.setattr(runner, "asset_class", lambda sess: "forex")
+    frames = _frames({"EUR/USD": "2024-01-09 08:00", "USD/JPY": "2024-01-09 08:00", "XAU/USD": "2024-01-09 18:00"},
+                     start="2024-01-09 00:00")
+    until = pd.Timestamp("2024-01-09 18:00", tz=UTC)
+    assert runner.lag_kind(_Sess, frames, ["EUR/USD", "USD/JPY"], until) == "error"
+
+
+def test_a_failing_symbol_of_one_session_alerts_once_and_keeps_that_session_out_of_backoff(monkeypatch):
+    from trading.live import alerts, store
+    from trading.live.runner import StepReport
+
+    class Fx:
+        id, exchange, timeframe = 1, "mt5", "1h"
+        symbols = ["EUR/USD", "GBP/USD", "USD/JPY", "AUD/USD", "USD/CAD", "USD/CHF", "NZD/USD"]
+        last_bar_ts = pd.Timestamp("2026-01-05 09:00", tz=UTC)
+
+    class Gold(Fx):
+        id, symbols = 2, ["XAU/USD"]
+
+    sessions = {1: Fx, 2: Gold}
+    sent = []
+    monkeypatch.setattr(alerts, "send", lambda text: sent.append(text) or True)
+    monkeypatch.setattr(store, "runnable", lambda mode: list(due))
+    monkeypatch.setattr(store, "info", lambda sid: sessions[sid])
+    monkeypatch.setattr(runner, "_newest", lambda sess: pd.Timestamp("2026-01-05 09:00", tz=UTC))
+    monkeypatch.setattr(runner, "advance", lambda sid: StepReport(sid, waiting="no new bar"))
+    monkeypatch.setattr(runner, "sync", lambda source, tf, syms: ["XAU/USD: down"] if "XAU/USD" in syms else [])
+
+    class Providers:
+        def get(self, exchange):
+            return object()
+
+    failing, quiet = set(), {}
+    for due in ([1, 2], [2], [1, 2], [2]):           # both due at the hour, gold alone in between
+        quiet.clear()
+        runner._cycle(None, Providers(), False, failing, quiet)
+        assert 2 not in quiet                         # never mistaken for a closed market
+    assert len(sent) == 1                             # one outage, one alert
+
+
+def test_mt5_fails_fast_for_a_while_after_a_failed_reconnect():
+    from types import SimpleNamespace
+
+    from trading.config import MarketSettings, MT5Settings
+    from trading.data.mt5 import MT5Provider
+
+    calls = {"init": 0}
+
+    def initialize(**kw):
+        calls["init"] += 1
+        return calls["init"] == 1                     # the first connect works, reconnects fail
+
+    mt5 = SimpleNamespace(initialize=initialize, last_error=lambda: (-10004, "No IPC connection"),
+                          symbol_select=lambda name, on: True, copy_rates_range=lambda *a: None,
+                          TIMEFRAME_H1=16385, TIMEFRAME_M1=1, TIMEFRAME_M5=5, TIMEFRAME_M15=15, TIMEFRAME_M30=30,
+                          TIMEFRAME_H4=16388, TIMEFRAME_D1=16408, TIMEFRAME_W1=32769)
+    cfg = MarketSettings(asset_class="forex", exchange="mt5", quote="USD", account="margin",
+                         mt5=MT5Settings(server_time="UTC"))
+    p = MT5Provider(cfg, mt5_module=mt5)
+    t0 = int(pd.Timestamp("2024-01-15", tz=UTC).timestamp() * 1000)
+    for _ in range(5):                                # five symbols synced during the outage
+        with pytest.raises(RuntimeError, match="reconnecting failed"):
+            p.fetch_closed_ohlcv("EUR/USD", "1h", t0, now_ms=t0 + 86_400_000)
+    assert calls["init"] == 2                         # one reconnect attempt, not one per symbol
