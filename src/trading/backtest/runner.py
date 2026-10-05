@@ -23,7 +23,35 @@ def bars_per_year(timeframe: str) -> float:
     return 365 * 86400 / ccxt.Exchange.parse_timeframe(timeframe)
 
 
+def annualisation(timeframe: str, asset_class: str, indexes: list[pd.DatetimeIndex]) -> float:
+    """Bars per year for CAGR / Sharpe: crypto trades around the clock; other markets close
+    (forex: weekends), so their bars per year are measured on the data (median over symbols)."""
+    if asset_class == "crypto":
+        return bars_per_year(timeframe)
+    per_year = [len(ix) / ((ix[-1] - ix[0]).total_seconds() / (365.25 * 86400))
+                for ix in indexes if len(ix) > 1 and ix[-1] > ix[0]]
+    return float(pd.Series(per_year).median()) if per_year else bars_per_year(timeframe)
+
+
 PIT_MIN_BARS = 30      # point-in-time: short-lived and delisted coins count too, that is the point
+BREAK_GAP_BARS = 3     # a pause this long, with a price jump beyond BREAK_RATIO, is a different asset
+BREAK_RATIO = 5.0
+
+
+def split_at_breaks(df: pd.DataFrame, timeframe: str) -> list[pd.DataFrame]:
+    """Split a history where the ticker changed hands or units: Binance reuses symbols (old LUNA
+    -> new LUNA, a 20000x jump after an 18-day pause) and redenominates (BNX x0.01). Across such
+    a break a backtest would book the jump as a trade result."""
+    if len(df) < 2:
+        return [df]
+    step = pd.Timedelta(seconds=ccxt.Exchange.parse_timeframe(timeframe))
+    gap = df.index.to_series().diff() > BREAK_GAP_BARS * step
+    ratio = df["open"] / df["close"].shift(1)
+    cuts = list(df.index[gap & ((ratio > BREAK_RATIO) | (ratio < 1 / BREAK_RATIO))])
+    if not cuts:
+        return [df]
+    edges = [df.index[0], *cuts]
+    return [df[(df.index >= a) & (df.index < b)] for a, b in zip(edges, cuts)] + [df[df.index >= cuts[-1]]]
 
 
 def load_symbol_data(timeframe: str, symbols: list[str] | None = None,
@@ -47,11 +75,20 @@ def load_symbol_data(timeframe: str, symbols: list[str] | None = None,
         if len(df) < min_bars:
             log.info("skip %s %s: only %d bars", sym, timeframe, len(df))
             continue
-        member = member_mask(membership, sym, pd.DatetimeIndex(df.index)) if membership else None
-        if member is not None and not member.any():
+        if not membership:
+            cost = CostModel.from_instrument(db.instrument(ex, sym), costs)
+            out.append(SymbolData(sym, Market.from_df(df), cost, df))
             continue
-        cost = CostModel.from_instrument(db.instrument(ex, sym), costs)
-        out.append(SymbolData(sym, Market.from_df(df), cost, df, member))
+        parts = split_at_breaks(df, timeframe)
+        if len(parts) > 1:
+            log.info("%s %s: history split at %s (ticker reused or redenominated)", sym, timeframe,
+                     ", ".join(f"{p.index[0]:%Y-%m-%d}" for p in parts[1:]))
+        for k, part in enumerate(parts):
+            member = member_mask(membership, sym, pd.DatetimeIndex(part.index))
+            if len(part) < min_bars or not member.any():
+                continue
+            cost = CostModel.from_instrument(db.instrument(ex, sym), costs)
+            out.append(SymbolData(sym if k == 0 else f"{sym}#{k + 1}", Market.from_df(part), cost, part, member))
     return out
 
 
@@ -92,17 +129,26 @@ def validate(timeframe: str, strategy_keys: list[str] | None = None,
         raise RuntimeError(f"No symbols with >= {s.validation.min_bars} bars on {timeframe}")
     start = min(d.market.index[0] for d in data)
     end = max(d.market.index[-1] for d in data) + pd.Timedelta(seconds=ccxt.Exchange.parse_timeframe(timeframe))
+    if membership:
+        # after the last ranked month nothing is a member: those bars would only dilute the holdout
+        last = max(m for months in membership.values() for m in months)
+        covered = pd.Timestamp(f"{last}-01", tz="UTC") + pd.offsets.MonthBegin(1)
+        if end > covered:
+            log.warning("The point-in-time universe ends with %s; validating up to %s, not %s. "
+                        "Rerun `trading universe build` to extend it.", last, covered.date(), end.date())
+            end = covered
     timeline = Timeline.build(start, end, s.validation)
     log.info("%s: %d symbols, %s -> %s, holdout from %s", timeframe, len(data),
              start.date(), end.date(), timeline.dev_end.date())
 
     chosen = resolve_strategies(strategy_keys, include_ports)
     stop_atr = s.paper_for(market).default_stop_atr
+    per_year = annualisation(timeframe, market.asset_class, [d.market.index for d in data])
     reports = []
     for key, (cls, _) in chosen.items():
         t0 = time.perf_counter()
         try:
-            v = StrategyValidator(cls, data, timeline, s.costs_for(market), s.validation, bars_per_year(timeframe),
+            v = StrategyValidator(cls, data, timeline, s.costs_for(market), s.validation, per_year,
                                   stop_atr=stop_atr, allow_short=market.allow_short)
             reports.append(v.run())
         except Exception:

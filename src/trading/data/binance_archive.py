@@ -17,6 +17,7 @@ import io
 import logging
 import re
 import time
+import weakref
 import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
@@ -43,17 +44,20 @@ Sleep = Callable[[float], None]
 class ArchiveError(RuntimeError):
     """A request the archive refused (4xx other than 404) or that kept failing after retries."""
 
+    unreachable = False      # every attempt failed without an HTTP answer (host blocked or down)
+
 
 def _get(client: httpx.Client, url: str, params: dict | None = None,
          sleep: Sleep = time.sleep) -> httpx.Response | None:
     """GET with retries on network errors, 429 and 5xx. None for 404 (the file does not exist)."""
-    last = ""
+    last, answered = "", False
     for i in range(ATTEMPTS):
         try:
             r = client.get(url, params=params, timeout=TIMEOUT)
         except httpx.TransportError as e:
             last = f"{type(e).__name__}: {e}"
         else:
+            answered = True
             if r.status_code == 404:
                 return None
             if r.status_code < 400:
@@ -65,7 +69,26 @@ def _get(client: httpx.Client, url: str, params: dict | None = None,
             wait = 2 ** i
             log.warning("GET %s failed (%s), retry in %ss", url, last, wait)
             sleep(wait)
-    raise ArchiveError(f"GET {url} {params or ''} failed after {ATTEMPTS} attempts: {last}")
+    err = ArchiveError(f"GET {url} {params or ''} failed after {ATTEMPTS} attempts: {last}")
+    err.unreachable = not answered
+    raise err
+
+
+_via_bucket: weakref.WeakSet = weakref.WeakSet()     # clients for which data.binance.vision proved unreachable
+
+
+def _download(client: httpx.Client, key: str, sleep: Sleep) -> httpx.Response | None:
+    """A file from data.binance.vision, or from the S3 bucket behind it when that host cannot be
+    reached at all (some networks block it; the bucket serves the same files)."""
+    if client not in _via_bucket:
+        try:
+            return _get(client, f"{ARCHIVE}/{key}", sleep=sleep)
+        except ArchiveError as e:
+            if not e.unreachable or ARCHIVE == LISTING:
+                raise                      # the host answered: a real refusal or outage, not a blocked network
+            log.warning("%s unreachable (%s); downloading from %s instead", ARCHIVE, e, LISTING)
+            _via_bucket.add(client)
+    return _get(client, f"{LISTING}/{key}", sleep=sleep)
 
 
 def _list(client: httpx.Client, prefix: str, path: str, sleep: Sleep) -> list[str]:
@@ -195,7 +218,7 @@ def download_month(client: httpx.Client, raw: str, interval: str, month: str, ca
         except zipfile.BadZipFile:
             log.warning("cached %s is corrupt; downloading again", path)
             path.unlink(missing_ok=True)
-    r = _get(client, f"{ARCHIVE}/{KLINES}{raw}/{interval}/{name}", sleep=sleep)
+    r = _download(client, f"{KLINES}{raw}/{interval}/{name}", sleep)
     if r is None:
         log.debug("%s: not in the archive", name)
         return []

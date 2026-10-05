@@ -34,6 +34,12 @@ R = TypeVar("R")
 
 PROGRESS_EVERY = 25
 
+# pegged and wrapped assets, including ones Binance no longer lists: no volatility of their own
+PEGGED = {"USDC", "BUSD", "TUSD", "PAX", "USDP", "USDS", "USDSB", "SUSD", "UST", "USTC", "DAI", "FDUSD", "USD1",
+          "USDE", "BFUSD", "RLUSD", "XUSD", "PYUSD", "EURI", "AEUR", "EUR", "GBP", "AUD", "BKRW", "FRAX", "U",
+          "PAXG", "XAUT", "WBTC", "WBETH", "BETH"}
+PEG_BAND = 0.03          # a month whose daily closes all stay within 3 % of 1.0 looks pegged
+
 
 # ---------------------------------------------------------------- months
 
@@ -64,16 +70,33 @@ def monthly_volume(rows_1d: Iterable[list]) -> dict[str, float]:
     return dict(out)
 
 
+def monthly_peg(rows_1d: Iterable[list]) -> dict[str, bool]:
+    """Per UTC month: did every daily close stay within PEG_BAND of 1.0 (a stablecoin)?"""
+    out: dict[str, bool] = {}
+    for r in rows_1d:
+        m = month_of(int(r[0]))
+        out[m] = out.get(m, True) and abs(float(r[4]) - 1.0) <= PEG_BAND
+    return out
+
+
 def rank_universe(volumes: dict[str, dict[str, float]], top_n: int,
-                  exclude: Iterable[str] = ()) -> dict[str, list[tuple[str, int, float]]]:
+                  exclude: Iterable[str] = (), last_seen: dict[str, str] | None = None,
+                  pegged: dict[str, set[str]] | None = None) -> dict[str, list[tuple[str, int, float]]]:
     """Members of each month: the top_n symbols by the *previous* month's quote volume.
 
     Using month M's own volume would be lookahead (a coin that crashes mid-month still
     trades heavily that month). Months run from the one after the first month with data
     through the one after the last, so the current month gets a membership too.
     Ties go to the alphabetically first symbol, so reruns give the same answer.
+
+    last_seen {symbol: "YYYY-MM-DD" of its last daily bar}: a coin that stopped trading before
+    the last days of M-1 is gone on the 1st of M and gets no slot. pegged {symbol: months}: a
+    coin that traded like a stablecoin in M-1 gets none either. Both use only what was known
+    on the 1st of M.
     """
     exclude = set(exclude)
+    last_seen = last_seen or {}
+    pegged = pegged or {}
     all_months = {m for v in volumes.values() for m in v}
     if not all_months:
         return {}
@@ -82,8 +105,10 @@ def rank_universe(volumes: dict[str, dict[str, float]], top_n: int,
     month = _shift(first, 1)
     while month <= _shift(last, 1):
         prev = _shift(month, -1)
+        gone_before = (date(int(month[:4]), int(month[5:]), 1) - pd.Timedelta(days=2)).isoformat()
         cands = sorted(((sym, v[prev]) for sym, v in volumes.items()
-                        if sym not in exclude and v.get(prev, 0.0) > 0),
+                        if sym not in exclude and v.get(prev, 0.0) > 0
+                        and last_seen.get(sym, "9999") >= gone_before and prev not in pegged.get(sym, ())),
                        key=lambda sv: (-sv[1], sv[0]))
         out[month] = [(sym, rank, vol) for rank, (sym, vol) in enumerate(cands[:top_n], start=1)]
         month = _shift(month, 1)
@@ -225,29 +250,40 @@ def build(exchange: str = "binance", quote: str = "USDT", top_n: int = 20, since
         raws = ba.archive_symbols(client, quote, sleep)
         log.info("Archive: %d %s pairs on %s (delisted included)", len(raws), quote, exchange)
 
-        def volumes_of(raw: str) -> dict[str, float]:
+        def volumes_of(raw: str) -> tuple[dict[str, float], str | None, set[str]]:
+            """(quote volume per month, date of the last daily bar, months it traded like a stablecoin)"""
             vol: dict[str, float] = defaultdict(float)
+            last, pegs = None, set()
             for m in ba.months(client, raw, "1d", sleep):
                 if m >= since:
-                    for month, v in monthly_volume(ba.download_month(client, raw, "1d", m, cache_dir, sleep)).items():
+                    rows = ba.download_month(client, raw, "1d", m, cache_dir, sleep)
+                    for month, v in monthly_volume(rows).items():
                         vol[month] += v
-            return dict(vol)
+                    pegs |= {month for month, flat in monthly_peg(rows).items() if flat}
+                    if rows:
+                        day = datetime.fromtimestamp(max(r[0] for r in rows) / 1000, tz=timezone.utc).date()
+                        last = max(last or "", day.isoformat())
+            return dict(vol), last, pegs
 
         volumes: dict[str, dict[str, float]] = {}
+        last_seen: dict[str, str] = {}
+        pegged: dict[str, set[str]] = {}
         failed: list[str] = []
-        for i, (raw, vol, err) in enumerate(_bounded(volumes_of, raws, max_workers), start=1):
+        for i, (raw, res, err) in enumerate(_bounded(volumes_of, raws, max_workers), start=1):
             if err is not None:
                 log.error("%s: daily volumes failed: %s", raw, err)
                 failed.append(raw)
-            elif vol:
-                volumes[ba.canonical(raw, quote)] = vol
+            elif res[0]:
+                sym = ba.canonical(raw, quote)
+                volumes[sym], last_seen[sym], pegged[sym] = res
             if i % PROGRESS_EVERY == 0 or i == len(raws):
                 log.info("Volumes: %d/%d symbols", i, len(raws))
         if failed:
             raise ba.ArchiveError(f"daily volumes failed for {len(failed)} symbols ({', '.join(failed[:10])}); "
                                   "nothing saved, rerun to retry (downloads are cached)")
 
-        ranking = rank_universe(volumes, top_n, exclude)
+        exclude |= {f"{base}/{quote}" for base in PEGGED}
+        ranking = rank_universe(volumes, top_n, exclude, last_seen, pegged)
         n_rows = save_membership(exchange, ranking)
         members = universe_symbols(membership_of(ranking))
         log.info("Universe: %d months ranked, %d symbols were ever in the top %d", len(ranking), len(members), top_n)

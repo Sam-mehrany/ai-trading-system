@@ -29,6 +29,7 @@ class Position:
     entry_fee: float            # account currency
     signal_id: int | None = None
     side: int = 1               # +1 long, -1 short
+    financing_rate: float = 0.0  # margin: annual rate on the entry notional for this side (+ earned, - paid)
     order: Order | None = field(default=None, repr=False)   # entry order, if opened this step
 
 
@@ -82,6 +83,7 @@ class ClosedTrade:
     exit_reason: str
     side: int = 1
     financing: float = 0.0      # margin accounts: earned (+) or paid (-) while holding
+    fx_rate: float = 1.0        # account-currency value of one quote unit the P&L was converted at
 
 
 @dataclass
@@ -160,10 +162,21 @@ class SessionState:
         return p.qty * price * self.conv(p.symbol, price)
 
     def value(self, p: Position, price: float) -> float:
-        """What a position adds to equity: spot, its market value; margin, its open P&L."""
+        """What a position adds to equity: spot, its market value; margin, its open P&L incl. financing so far."""
         if not self.margin:
             return p.qty * price
-        return p.side * p.qty * (price - p.entry_price) * self.conv(p.symbol, price)
+        return (p.side * p.qty * (price - p.entry_price) + self.accrued_quote(p)) * self.conv(p.symbol, price)
+
+    def accrued_quote(self, p: Position) -> float:
+        """Financing a margin position has accrued up to the bar being processed, in its quote currency.
+
+        Brokers book swaps every night; booking them only at the exit would let months of carry
+        land on one day, after the kill switch and the daily loss limit had looked at inflated equity.
+        """
+        if not p.financing_rate or self.clock is None:
+            return 0.0
+        days = (self.clock - p.entry_ts).total_seconds() / 86400
+        return p.qty * p.entry_price * p.financing_rate * days / 365
 
     def equity(self, prices: dict[str, float]) -> float:
         return self.cash + sum(self.value(p, prices.get(s, p.entry_price)) for s, p in self.positions.items())

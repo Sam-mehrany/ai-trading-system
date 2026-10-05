@@ -150,9 +150,15 @@ set the chart timezone to UTC, Strategy Tester → List of trades → Export.
   open P&L. Positions are sized to the stop as usual, up to `max_position_frac` x equity each and
   `max_leverage` x equity together. P&L in another currency (USD/JPY) is converted at the pair's
   own price; crosses without the account currency (EUR/GBP) are refused for now. Overnight
-  financing (swap rates from the broker) is booked when a position closes and is part of the
-  backtest too. Correlation limits know the direction: long EUR/USD plus short USD/CHF is one bet
-  on the dollar.
+  financing (swap rates from the broker) accrues in equity every bar, is booked to the balance when
+  the position closes, and is part of the backtest too. Correlation limits know the direction: long
+  EUR/USD plus short USD/CHF is one bet on the dollar. Reconciliation recomputes every closed trade
+  from its two fills and checks the conversion rate against the pair's price.
+- **Weekends and gaps:** a pair that opens an hour after the others (gold on Sunday) is noted in the
+  journal, and only a lag of 3 real bars is alerted. Crypto trades around the clock, so there any
+  missing bar is alerted as before. While the market is closed the runner checks every 15 minutes.
+  If the MetaTrader terminal is closed or restarted, the runner reconnects; if that fails it raises
+  an error instead of mistaking the outage for a quiet market.
 - **Costs:** usually no commission; the spread is measured with `measure-spreads`. The `costs:`
   block of the market overrides the backtest defaults (no market-impact term: forex volume is a
   tick count).
@@ -170,8 +176,20 @@ Binance's public archive (data.binance.vision, no key), ranks every USDT pair th
 delisted ones included, by the previous month's quote volume, and stores each month's top N
 (`watchlist_size`, minus `exclude`) plus their candles. `--universe pit` then validates on every
 coin that was in the universe at the time, entering only while it was a member (open trades run
-their course). The first build downloads a few GB of monthly files into `data_cache/binance_vision`;
-reruns reuse them. Paper sessions still trade the current watchlist.
+their course).
+
+- Only what was known on the 1st of each month counts: coins that had already stopped trading,
+  and coins that traded like a stablecoin (BUSD, PAX, UST ...) the month before, get no slot.
+- The portfolio metrics (drawdown, Sharpe) count a coin only while it was tradable, so the many
+  coins outside the universe don't flatten them.
+- Reused tickers and redenominations (old LUNA -> new LUNA, BNX x0.01) are split into separate
+  histories, so no trade books the jump between two different assets.
+- Validation stops where the ranking ends (the archive publishes whole months); rebuild monthly.
+- `paper start` shows which universe each verdict came from.
+- The first build downloads a few GB of monthly files into `data_cache/binance_vision` (reruns
+  reuse them) and also extends the stored history of today's coins back to `--since`.
+  Point-in-time validation covers 200+ coins: prefer `-t 1d` or `-t 4h`; 1h needs several GB of RAM.
+- Paper sessions still trade the current watchlist.
 
 ## How a strategy is judged
 

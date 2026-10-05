@@ -62,18 +62,19 @@ class PaperBroker:
             conv = st.conv(pos.symbol, mid)
             fee = pos.qty * px * cost.fee * conv
             days = (bar.ts - pos.entry_ts).total_seconds() / 86400
-            financing = cost.financing(side, pos.qty * pos.entry_price, days) * conv
+            financing = pos.qty * pos.entry_price * pos.financing_rate * days / 365 * conv
             booked = side * pos.qty * (px - pos.entry_price) * conv - fee + financing
             st.cash += booked
             pnl = booked - pos.entry_fee
-            invested = pos.qty * pos.entry_price * conv
+            # notional at entry in the account currency (USD/JPY: qty dollars), whatever the rate is now
+            invested = pos.qty * pos.entry_price * st.conv(pos.symbol, pos.entry_price)
             ret = pnl / invested if invested else 0.0
         exit_side = "sell" if pos.side > 0 else "buy"
         st.fills.append(FillEvent(order, pos.symbol, exit_side, bar.ts, pos.qty, px, fee, reason,
                                   pos.side * (1 - px / mid) * 1e4 if st.margin else (1 - px / mid) * 1e4))
         st.closed.append(ClosedTrade(
             pos.symbol, pos.strategy_key, pos.entry_ts, bar.ts, pos.qty, pos.entry_price, px,
-            pos.entry_fee + fee, pnl, ret, reason, pos.side, financing,
+            pos.entry_fee + fee, pnl, ret, reason, pos.side, financing, conv if st.margin else 1.0,
         ))
         del st.positions[pos.symbol]
 
@@ -144,9 +145,10 @@ class PaperBroker:
             fee = qty * px * cost.fee * st.conv(o.symbol, bar.open)
             st.cash -= fee
             slip = side * (px / o.signal_price - 1) * 1e4 if o.signal_price else None
+        rate = (cost.financing_long if side > 0 else cost.financing_short) if st.margin else 0.0
         st.fills.append(FillEvent(o, o.symbol, o.side, bar.ts, qty, px, fee, o.reason, slip))
         st.positions[o.symbol] = Position(o.symbol, o.strategy_key, qty, px, bar.ts, o.stop, o.target, fee,
-                                          o.signal_id, side, order=o)
+                                          o.signal_id, side, rate, order=o)
         return True
 
 

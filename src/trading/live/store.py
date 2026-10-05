@@ -167,11 +167,14 @@ def load_state(conn: Connection, session_id: int) -> tuple[SessionState, DayStat
         "account_ccy FROM sessions WHERE id = %s", (session_id,)).fetchone()
     st = SessionState(session_id, float(cash), float(peak), status, utc(last), account=account, account_ccy=ccy)
 
-    for sym, key, qty, px, opened, stop_, target, fee, sig, side in conn.execute(
-            """SELECT symbol, strategy_key, qty, avg_price, opened_at, stop, target, entry_fee, signal_id, side
-               FROM positions WHERE session_id = %s ORDER BY opened_at, symbol""", (session_id,)):
+    for sym, key, qty, px, opened, stop_, target, fee, sig, side, rate in conn.execute(
+            """SELECT symbol, strategy_key, qty, avg_price, opened_at, stop, target, entry_fee, signal_id, side,
+                      financing_rate
+               FROM positions p WHERE session_id = %s
+               ORDER BY opened_at, array_position((SELECT symbols FROM sessions WHERE id = p.session_id), symbol),
+                        symbol""", (session_id,)):
         st.positions[sym] = Position(sym, key, float(qty), float(px), utc(opened), fnum(stop_), fnum(target),
-                                     float(fee), sig, side)
+                                     float(fee), sig, side, float(rate))
 
     for oid, coid, sym, side, qty, reason, key, bar_ts, stop_, target, sig, sig_px in conn.execute(
             """SELECT id, client_order_id, symbol, side, qty, reason, strategy_key, bar_ts, stop, target,
@@ -227,11 +230,11 @@ def save(conn: Connection, session_id: int, st: SessionState, day: DayState, por
         if st.closed:
             cur.executemany(
                 """INSERT INTO session_trades (session_id, symbol, strategy_key, entry_ts, exit_ts, qty,
-                       entry_price, exit_price, fees, pnl, net_ret, exit_reason, side, financing)
-                   VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+                       entry_price, exit_price, fees, pnl, net_ret, exit_reason, side, financing, fx_rate)
+                   VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
                 [(session_id, t.symbol, t.strategy_key, t.entry_ts, t.exit_ts, dec(t.qty), dec(t.entry_price),
                   dec(t.exit_price), dec(t.fees), dec(t.pnl), dec(t.net_ret), t.exit_reason, t.side,
-                  dec(t.financing)) for t in st.closed],
+                  dec(t.financing), dec(t.fx_rate)) for t in st.closed],
             )
         if st.journal:
             cur.executemany(
@@ -253,10 +256,10 @@ def save(conn: Connection, session_id: int, st: SessionState, day: DayState, por
             p.signal_id = p.order.decision.signal_id
         conn.execute(
             """INSERT INTO positions (session_id, symbol, qty, avg_price, stop, target, opened_at, strategy_key,
-                   signal_id, entry_fee, side)
-               VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+                   signal_id, entry_fee, side, financing_rate)
+               VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
             (session_id, p.symbol, dec(p.qty), dec(p.entry_price), dec(p.stop), dec(p.target), p.entry_ts,
-             p.strategy_key, p.signal_id, dec(p.entry_fee), p.side),
+             p.strategy_key, p.signal_id, dec(p.entry_fee), p.side, dec(p.financing_rate)),
         )
 
     conn.execute(

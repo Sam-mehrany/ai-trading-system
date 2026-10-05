@@ -64,17 +64,20 @@ def trades(session_id: int) -> pd.DataFrame:
 def positions(session_id: int) -> pd.DataFrame:
     """Open positions marked at the last stored close. value: notional in the account currency."""
     df = frame("""SELECT p.symbol, p.side, p.strategy_key, p.qty, p.avg_price, p.stop, p.target, p.opened_at,
-                         (SELECT c.close FROM candles c WHERE c.exchange = s.exchange AND c.symbol = p.symbol
-                              AND c.timeframe = s.timeframe ORDER BY c.ts DESC LIMIT 1) AS last_price,
-                         s.account, s.account_ccy
+                         c.close AS last_price, c.ts AS last_ts, p.financing_rate, s.account, s.account_ccy
                   FROM positions p JOIN sessions s ON s.id = p.session_id
+                  LEFT JOIN LATERAL (SELECT ts, close FROM candles c WHERE c.exchange = s.exchange
+                                         AND c.symbol = p.symbol AND c.timeframe = s.timeframe
+                                     ORDER BY c.ts DESC LIMIT 1) c ON TRUE
                   WHERE p.session_id = %s ORDER BY p.opened_at""", (session_id,))
     if len(df):
         conv = [fx.quote_to_account(sym, px, ccy) if acc == "margin" and ccy and px == px else 1.0
                 for sym, px, acc, ccy in zip(df["symbol"], df["last_price"], df["account"], df["account_ccy"])]
+        days = (pd.to_datetime(df["last_ts"], utc=True) - pd.to_datetime(df["opened_at"], utc=True)).dt.total_seconds() / 86400
+        df["financing"] = df["qty"] * df["avg_price"] * df["financing_rate"].fillna(0) * days.clip(lower=0) / 365 * conv
         df["value"] = df["qty"] * df["last_price"] * conv
-        df["unrealized"] = df["side"] * df["qty"] * (df["last_price"] - df["avg_price"]) * conv
-        df = _side(df.drop(columns=["account", "account_ccy"]))
+        df["unrealized"] = df["side"] * df["qty"] * (df["last_price"] - df["avg_price"]) * conv + df["financing"]
+        df = _side(df.drop(columns=["account", "account_ccy", "financing_rate", "last_ts"]))
     return df
 
 

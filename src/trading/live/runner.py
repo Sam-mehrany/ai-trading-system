@@ -37,7 +37,7 @@ from trading.live.store import SessionInfo
 log = logging.getLogger(__name__)
 
 DATA_GRACE = pd.Timedelta(minutes=10)
-LAG_ERROR_BARS = 3          # a symbol this many bars behind is an error (alerted), fewer is a data note
+LAG_ERROR_BARS = 3          # markets with closures: a symbol this many bars behind is an error (alerted)
 CLOSED_BACKOFF = pd.Timedelta(minutes=15)
 
 
@@ -133,6 +133,20 @@ def horizon(frames: dict[str, pd.DataFrame], now: pd.Timestamp, step: pd.Timedel
     return newest, lagging, wait
 
 
+def lag_kind(sess: SessionInfo, frames: dict[str, pd.DataFrame], lagging: list[str], until: pd.Timestamp) -> str:
+    """Journal kind for symbols missing the newest bar: "error" is alerted, "data" only recorded.
+
+    Crypto trades around the clock, so any missing bar is an error. Forex instruments open at
+    slightly different times (gold an hour after the pairs on Sunday), so a lag of a bar or two
+    is normal there; it is counted in bars that exist (the weekend is not a lag of 48 bars).
+    """
+    if asset_class(sess) == "crypto":
+        return "error"
+    idx = pd.DatetimeIndex(sorted(set().union(*(df.index for df in frames.values()))))
+    behind = max(int(((idx > frames[sym].index[-1]) & (idx <= until)).sum()) for sym in lagging)
+    return "error" if behind >= LAG_ERROR_BARS else "data"
+
+
 def _report(st: SessionState, rep: StepReport, bars: int) -> None:
     """Copy what the step produced before saving clears it."""
     rep.bars = bars
@@ -170,8 +184,7 @@ def advance(session_id: int, now: pd.Timestamp | None = None, veto: VetoFn | Non
         bars = core.bar_times(st.last_bar_ts, until)
         if lagging:
             st.clock = until
-            behind = max((until - frames[sym].index[-1]) / step for sym in lagging)
-            st.note("error" if behind >= LAG_ERROR_BARS else "data",
+            st.note(lag_kind(sess, frames, lagging, until),
                     f"no {sess.timeframe} candle at {until} for {', '.join(lagging)}; continuing without them",
                     data={"lagging": lagging})
         for ts in bars:

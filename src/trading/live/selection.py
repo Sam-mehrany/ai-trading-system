@@ -34,6 +34,7 @@ class StrategySpec:
     n_trades: int
     stop_atr: float | None = None       # protective stop (x ATR) the validation run used; None: older run
     allow_short: bool | None = None     # validated with the short side; None: older (long-only) run
+    universe: str | None = None         # "current" watchlist or "pit" (point-in-time); None: older run
 
     def evidence(self) -> Evidence | None:
         if not self.n_trades or self.avg_gross_bps is None:
@@ -66,7 +67,7 @@ def latest_verdicts(exchange: str, timeframe: str) -> dict[str, StrategySpec]:
         rows = conn.execute(
             """SELECT DISTINCT ON (s.key) s.key, s.source, v.port_id, p.code_hash, v.run_id, v.passed,
                       v.oos_metrics, v.holdout, v.final_params, (r.config->'risk'->>'default_stop_atr')::float,
-                      (r.config->'risk'->>'allow_short')::boolean
+                      (r.config->'risk'->>'allow_short')::boolean, r.config->>'universe'
                FROM strategy_verdicts v
                JOIN validation_runs r ON r.id = v.run_id
                JOIN strategy_ports p ON p.id = v.port_id
@@ -76,10 +77,10 @@ def latest_verdicts(exchange: str, timeframe: str) -> dict[str, StrategySpec]:
             (exchange, timeframe),
         ).fetchall()
     out = {}
-    for key, source, port_id, code_hash, run_id, passed, oos, holdout, params, stop_atr, shorts in rows:
+    for key, source, port_id, code_hash, run_id, passed, oos, holdout, params, stop_atr, shorts, universe in rows:
         edge, n = pooled_edge(oos, holdout)
         out[key] = StrategySpec(key, params or {}, port_id, source == "builtin", code_hash, run_id,
-                                bool(passed), edge, n, stop_atr, shorts)
+                                bool(passed), edge, n, stop_atr, shorts, universe or "current")
     return out
 
 

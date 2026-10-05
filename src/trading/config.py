@@ -139,6 +139,13 @@ class Settings(BaseModel):
     def _known_active_market(self):
         if self.active_market not in self.markets:
             raise ValueError(f"active market {self.active_market!r} is not one of {sorted(self.markets)}")
+        for name, m in self.markets.items():
+            for block, model in (("costs", BacktestSettings), ("paper", PaperSettings)):
+                unknown = sorted(set(getattr(m, block)) - set(model.model_fields))
+                if unknown:
+                    raise ValueError(f"markets.{name}.{block}: unknown setting(s) {unknown}")
+            self.costs_for(m)          # type errors in the overrides surface here, not mid-run
+            self.paper_for(m)
         return self
 
     @property
@@ -153,7 +160,7 @@ class Settings(BaseModel):
         raise KeyError(f"no market in settings uses exchange {exchange!r}")
 
     def costs_for(self, market: MarketSettings) -> BacktestSettings:
-        return self.backtest.model_copy(update=market.costs)
+        return BacktestSettings.model_validate({**self.backtest.model_dump(), **market.costs})
 
     def paper_for(self, market: MarketSettings) -> PaperSettings:
         return PaperSettings.model_validate({**self.paper.model_dump(), **market.paper})

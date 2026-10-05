@@ -152,11 +152,7 @@ def test_lagging_symbol_waits_then_continues(pg):
     rep = runner.advance(sid, now=idx[501] + STEP + pd.Timedelta(minutes=1), use_llm=False)
     assert rep.waiting and "CCC/USDT" in rep.waiting and rep.bars == 0
     rep = runner.advance(sid, now=idx[501] + STEP + LATE, use_llm=False)
-    assert rep.bars == 1 and not rep.events       # one bar behind: journalled as data, not alerted as an error
-    with db.pool().connection() as conn:
-        kinds = conn.execute("SELECT kind FROM journal WHERE session_id = %s AND message LIKE %s",
-                             (sid, "%CCC/USDT%")).fetchall()
-    assert kinds == [("data",)]
+    assert rep.bars == 1 and any("CCC/USDT" in e[2] for e in rep.events)     # crypto: any lag is alerted
     assert runner.advance(sid, now=idx[501] + STEP + LATE, use_llm=False).waiting == "no new bar"
     assert store.info(sid).last_bar_ts == idx[501]
 

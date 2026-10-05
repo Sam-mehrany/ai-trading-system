@@ -186,7 +186,7 @@ def backtest(
 
     from trading.backtest.engine import simulate
     from trading.backtest.metrics import equity_metrics, trade_metrics
-    from trading.backtest.runner import bars_per_year, load_symbol_data
+    from trading.backtest.runner import annualisation, load_symbol_data
     from trading.backtest.stops import trade_signals
     from trading.strategies import get_strategy
 
@@ -204,7 +204,7 @@ def backtest(
         res = simulate(d.market, trade_signals(strat, d.df, stop_atr, shorts), d.cost, capital=bt.capital)
         tm = trade_metrics(res.trades)
         rets = pd.Series(res.equity).pct_change().fillna(res.equity[0] / bt.capital - 1)
-        em = equity_metrics(rets, bars_per_year(timeframe))
+        em = equity_metrics(rets, annualisation(timeframe, s.market.asset_class, [d.market.index]))
         table.add_row(repr(strat), _fmt(tm.get("n_trades"), "int"), _fmt(tm.get("win_rate"), "pct"),
                       _fmt(tm.get("avg_net_bps")), _fmt(tm.get("avg_cost_bps")), _fmt(tm.get("profit_factor")),
                       _fmt(em.get("total_return"), "pct"), _fmt(em.get("cagr"), "pct"), _fmt(em.get("sharpe")),
@@ -230,6 +230,8 @@ def validate(
     """Walk-forward + holdout validation of strategies across the watchlist."""
     from trading.backtest.runner import validate as run
 
+    if universe == "pit":
+        _require_schema()
     try:
         run_id, tl, reports = run(timeframe, strategy or None, save=save, include_ports=ports, universe=universe)
     except (RuntimeError, ValueError) as e:
@@ -291,18 +293,25 @@ def universe_build(
 @universe_app.command("show")
 def universe_show(month: str = typer.Argument(None, help="YYYY-MM; default: the last 3 months")) -> None:
     """Which symbols were in the universe, month by month."""
+    from collections import defaultdict
+
     from trading.data.universe import load_membership
 
-    membership = load_membership(get_settings().market.exchange)
+    _require_schema()
+    membership = load_membership(get_settings().market.exchange)      # {symbol: months}
     if not membership:
         console.print("No universe stored: run `trading universe build`.")
         raise typer.Exit(1)
-    months = [month] if month else sorted(membership)[-3:]
-    for mo in months:
-        syms = sorted(membership.get(mo, ()))
-        console.print(f"[bold]{mo}[/] ({len(syms)}): {', '.join(syms) or '-'}")
-    ever = sorted(set().union(*membership.values()))
-    console.print(f"[dim]{len(membership)} months, {len(ever)} symbols ever included.[/]")
+    by_month: dict[str, set[str]] = defaultdict(set)
+    for sym, months in membership.items():
+        for mo in months:
+            by_month[mo].add(sym)
+    if month and month not in by_month:
+        raise _fail(ValueError(f"{month}: not a ranked month ({min(by_month)} .. {max(by_month)})"))
+    for mo in [month] if month else sorted(by_month)[-3:]:
+        syms = sorted(by_month[mo])
+        console.print(f"[bold]{mo}[/] ({len(syms)}): {', '.join(syms)}")
+    console.print(f"[dim]{len(by_month)} months, {len(membership)} symbols ever included.[/]")
 
 
 # ---------------------------------------------------------------- harvesting
@@ -520,11 +529,15 @@ def _px(v) -> str:
 def _print_specs(specs, notes) -> None:
     for n in notes:
         console.print(f"[yellow]{n}[/]")
-    table = Table("Strategy", "Parameters", "Validation run", "Passed", "OOS trades", "Avg gross bps")
+    table = Table("Strategy", "Parameters", "Validation run", "Universe", "Passed", "OOS trades", "Avg gross bps")
     for sp in specs:
-        table.add_row(sp.key, str(sp.params), str(sp.run_id), "[green]yes[/]" if sp.passed else "[red]no[/]",
+        universe = {"pit": "point-in-time", "current": "current watchlist"}.get(sp.universe or "", "-")
+        table.add_row(sp.key, str(sp.params), str(sp.run_id), universe, "[green]yes[/]" if sp.passed else "[red]no[/]",
                       str(sp.n_trades), _fmt(sp.avg_gross_bps))
     console.print(table)
+    if any(sp.universe == "current" for sp in specs) and any(sp.universe == "pit" for sp in specs):
+        console.print("[yellow]These verdicts come from different universes: the newest run per strategy is "
+                      "used. Rerun validation for all of them on one universe to compare like with like.[/]")
 
 
 def _print_summary(session_id: int) -> None:

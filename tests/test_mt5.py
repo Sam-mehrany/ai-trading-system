@@ -208,18 +208,54 @@ def test_duplicates_and_unsorted_rows_are_cleaned():
 def test_history_start_is_fine_but_a_failure_mid_range_raises():
     start = server_s(2024, 1, 1)
     arr = rates(start + 60 * np.arange(10))
-    mt5 = fake_mt5(error=(-10004, "No IPC connection"))
+    mt5 = fake_mt5(error=(-1, "Terminal: Call failed"))
     windows = iter([None, arr, None])
     mt5.copy_rates_range = lambda *a: next(windows)
     p = make(mt5, server_time="UTC")
     since = utc_ms(2023, 11, 1)
-    with pytest.raises(RuntimeError, match="No IPC connection"):
+    with pytest.raises(RuntimeError, match="Call failed"):
         p.fetch_closed_ohlcv("EUR/USD", "1m", since, now_ms=since + 2 * CHUNK_BARS * MIN + MIN)
 
     windows = iter([None, arr, arr[:0]])
     mt5.copy_rates_range = lambda *a: next(windows)
     candles = p.fetch_closed_ohlcv("EUR/USD", "1m", since, now_ms=since + 2 * CHUNK_BARS * MIN + MIN)
     assert len(candles) == 10
+
+
+def test_unreachable_terminal_raises_after_one_reconnect():
+    # a closed or restarted terminal must not look like "no history" (that would mark history exhausted)
+    mt5 = fake_mt5(error=(-10004, "No IPC connection"))
+    mt5.copy_rates_range = lambda *a: None
+    p = make(mt5, server_time="UTC")
+    with pytest.raises(RuntimeError, match="No IPC connection"):
+        p.fetch_closed_ohlcv("EUR/USD", "1h", utc_ms(2024, 1, 15), now_ms=utc_ms(2024, 1, 16))
+    assert len(mt5.calls.initialize) == 2                     # the constructor's, plus one reconnect
+
+
+def test_reconnect_recovers_after_a_terminal_restart():
+    arr = rates(server_s(2024, 1, 15) + 3600 * np.arange(3))
+    state = {"up": False}
+    mt5 = fake_mt5(error=(-10004, "No IPC connection"))
+    mt5.copy_rates_range = lambda *a: arr if state["up"] else None
+    p = make(mt5, server_time="UTC")
+    mt5.initialize = lambda **kw: state.update(up=True) or True
+    candles = p.fetch_closed_ohlcv("EUR/USD", "1h", utc_ms(2024, 1, 15), now_ms=utc_ms(2024, 1, 16))
+    assert [c[0] for c in candles] == [utc_ms(2024, 1, 15, h) for h in range(3)]
+
+
+def test_a_bar_that_just_ended_waits_for_its_last_ticks():
+    hour = server_s(2024, 1, 15, 10)
+    arr = rates(hour + 3600 * np.arange(2))                  # 10:00 and 11:00 bars
+    mt5 = fake_mt5()
+    mt5.copy_rates_range = lambda *a: arr
+    p = make(mt5, server_time="UTC")
+    end_of_11 = utc_ms(2024, 1, 15, 12)
+    p.milliseconds = lambda: end_of_11 + 2_000              # 2 s after the 11:00 bar ended
+    assert [c[0] for c in p.fetch_closed_ohlcv("EUR/USD", "1h", utc_ms(2024, 1, 15, 10))] == [utc_ms(2024, 1, 15, 10)]
+    p.milliseconds = lambda: end_of_11 + 6_000
+    assert len(p.fetch_closed_ohlcv("EUR/USD", "1h", utc_ms(2024, 1, 15, 10))) == 2
+    # an explicit end in the past (backward fill) is not affected
+    assert len(p.fetch_closed_ohlcv("EUR/USD", "1h", utc_ms(2024, 1, 15, 10), now_ms=end_of_11)) == 2
 
 
 def test_timeframes_map_to_mt5_constants():
@@ -342,6 +378,18 @@ def test_swap_in_deposit_currency_usdjpy():
     assert row["min_notional"] == pytest.approx(0.01 * 100_000 * 150)   # in JPY, the quote currency
 
 
+def test_swap_in_margin_currency_follows_the_symbols_margin_currency(caplog):
+    gold = info(swap_mode=3, contract=100.0)
+    gold.currency_margin = "USD"                       # margined in the quote currency at this broker
+    assert annual_financing("XAU/USD", gold, -5.0, 2400.0, "USD") == pytest.approx(-5 / (100 * 2400) * 365)
+    gold.currency_margin = "XAU"
+    assert annual_financing("XAU/USD", gold, -5.0, 2400.0, "USD") == pytest.approx(-5 / 100 * 365)
+    gold.currency_margin = "EUR"
+    with caplog.at_level(logging.WARNING, logger="trading.data.mt5"):
+        assert annual_financing("XAU/USD", gold, -5.0, 2400.0, "USD") == 0.0
+    assert "margin currency EUR" in caplog.text
+
+
 def test_unconvertible_or_unknown_swap_is_zero_with_warning(caplog):
     with caplog.at_level(logging.WARNING, logger="trading.data.mt5"):
         assert annual_financing("EUR/GBP", info(swap_mode=4), -3.0, 0.85, "USD") == 0.0
@@ -394,5 +442,8 @@ def test_last_price_and_clock_diagnostics():
     assert p.configured_offset_hours(utc_ms(2024, 1, 16, 12)) == 2.0      # NY+7 in winter
     assert p.configured_offset_hours(utc_ms(2024, 7, 16, 12)) == 3.0      # and in summer
     assert make(fake_mt5()).server_offset_hours("EUR/USD") is None
+    for stale in (20 * 60, 2 * 86400):                 # a quiet 20 minutes, a weekend: no reading, not a wrong one
+        old = SimpleNamespace(bid=1.0999, ask=1.1001, time=int(now_s + 2 * 3600 - stale))
+        assert make(fake_mt5(ticks={"EURUSD": old})).server_offset_hours("EUR/USD", now_s=now_s) is None
     with pytest.raises(RuntimeError, match="no tick"):
         make(fake_mt5()).last_price("EUR/USD")

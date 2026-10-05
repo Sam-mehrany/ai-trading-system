@@ -24,12 +24,17 @@ def invert(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def to_short(inverse_signals: pd.DataFrame) -> pd.DataFrame:
-    """Long signals computed on the inverse pair, expressed as short signals on the real pair."""
+    """Long signals computed on the inverse pair, expressed as short signals on the real pair.
+
+    A stop at or below 0 never triggers for a long: it becomes no stop (NaN). A target at or
+    below 0 triggers at once for a long: it becomes +inf, which a short's low always reaches.
+    """
     out = pd.DataFrame(index=inverse_signals.index)
     out["short_entry"] = inverse_signals["entry"]
     out["short_exit"] = inverse_signals["exit"]
-    out["short_stop"] = 1 / inverse_signals["stop"]
-    out["short_target"] = 1 / inverse_signals["target"]
+    out["short_stop"] = 1 / inverse_signals["stop"].where(inverse_signals["stop"] > 0)
+    out["short_target"] = 1 / inverse_signals["target"].clip(lower=0)
     if "initial_stop" in inverse_signals:
-        out["short_initial_stop"] = 1 / inverse_signals["initial_stop"]
+        stop = inverse_signals["initial_stop"]
+        out["short_initial_stop"] = 1 / stop.where(stop > 0)
     return out

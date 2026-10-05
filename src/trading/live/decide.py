@@ -192,6 +192,7 @@ def plan_entries(
         orders.append(Order(c.symbol, "buy" if c.side > 0 else "sell", qty, "entry", c.strategy_key, c.bar_ts,
                             stop=plan["stop"], target=c.target, signal_price=c.close, decision=dec))
         sizes.append(qty * c.close * c.conv if st.margin else qty * c.close)
+        sides[c.symbol] = c.side
     return orders
 
 

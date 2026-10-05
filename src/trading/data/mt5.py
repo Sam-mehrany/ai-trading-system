@@ -43,6 +43,8 @@ TIMEFRAMES = {
 # The terminal refuses ranges longer than its "Max bars in chart" setting (100k by default),
 # so long backfills are requested in date windows spanning well below that.
 CHUNK_BARS = 50_000
+SETTLE_MS = 5_000             # a bar counts as closed this long after its end: its last ticks may still arrive
+IPC_ERROR = -10000            # last_error codes -10001..-10005: the terminal is not reachable (not "no data")
 
 # SYMBOL_SWAP_MODE_*: the unit of symbol_info().swap_long / swap_short.
 SWAP_DISABLED = 0
@@ -145,8 +147,18 @@ def annual_financing(symbol: str, info, swap: float, price: float, account: str)
         return 0.0
     if mode == SWAP_POINTS:
         return swap * float(info.point) / price * DAYS_PER_YEAR
-    if mode in (SWAP_CURRENCY_SYMBOL, SWAP_CURRENCY_MARGIN):
+    if mode == SWAP_CURRENCY_SYMBOL:
         return swap / contract * DAYS_PER_YEAR
+    if mode == SWAP_CURRENCY_MARGIN:
+        base, quote = fx.split(symbol)
+        margin_ccy = getattr(info, "currency_margin", None) or base
+        if margin_ccy == base:
+            return swap / contract * DAYS_PER_YEAR
+        if margin_ccy == quote:                     # e.g. gold margined in USD at some brokers
+            return swap / (contract * price) * DAYS_PER_YEAR
+        log.warning("%s: swap is quoted in the margin currency %s, which is neither side of the pair; "
+                    "financing taken as 0", symbol, margin_ccy)
+        return 0.0
     if mode == SWAP_CURRENCY_DEPOSIT:
         try:
             per_quote = fx.quote_to_account(symbol, price, account)
@@ -184,6 +196,7 @@ class MT5Provider(Provider):
         if cfg.mt5.terminal_path:
             kwargs["path"] = cfg.mt5.terminal_path
         kwargs.update(_login_from_env())
+        self._init_kwargs = kwargs
         if not self.mt5.initialize(**kwargs):
             where = f" at {cfg.mt5.terminal_path}" if cfg.mt5.terminal_path else ""
             raise RuntimeError(
@@ -191,6 +204,25 @@ class MT5Provider(Provider):
                 "and logged in to an account (or MT5_LOGIN / MT5_PASSWORD / MT5_SERVER set in .env)?")
         log.info("MT5 terminal connected (server_time %s, login %s)",
                  self.server_time, kwargs.get("login", "as logged in"))
+
+    def _ipc_error(self) -> bool:
+        err = self.mt5.last_error()
+        try:
+            return int(err[0]) <= IPC_ERROR
+        except (TypeError, ValueError, IndexError):
+            return False
+
+    def _rates(self, name: str, tf: int, server_start: int, server_end: int):
+        """copy_rates_range, reconnecting once if the terminal went away (restarted, closed, logged out)."""
+        rates = self.mt5.copy_rates_range(name, tf, server_start, server_end)
+        if rates is None and self._ipc_error():
+            log.warning("MT5 terminal unreachable (%s); reconnecting", self.mt5.last_error())
+            self.mt5.shutdown() if hasattr(self.mt5, "shutdown") else None
+            if self.mt5.initialize(**self._init_kwargs):
+                self._selected.clear()
+                self._select_name(name)
+                rates = self.mt5.copy_rates_range(name, tf, server_start, server_end)
+        return rates
 
     # symbols and timeframes
 
@@ -201,13 +233,17 @@ class MT5Provider(Provider):
     def _select(self, symbol: str) -> str:
         """Broker name of `symbol`, added to Market Watch: the terminal only serves data for those."""
         name = self.broker_symbol(symbol)
-        if name not in self._selected:
-            if not self.mt5.symbol_select(name, True):
-                raise ValueError(
-                    f"{symbol}: symbol {name!r} is not available in the MT5 terminal ({self.mt5.last_error()}). "
-                    "Brokers often add a suffix (EURUSD.m, EURUSDpro): set mt5.symbol_suffix for this market.")
-            self._selected.add(name)
+        if name not in self._selected and not self._select_name(name):
+            raise ValueError(
+                f"{symbol}: symbol {name!r} is not available in the MT5 terminal ({self.mt5.last_error()}). "
+                "Brokers often add a suffix (EURUSD.m, EURUSDpro): set mt5.symbol_suffix for this market.")
         return name
+
+    def _select_name(self, name: str) -> bool:
+        if self.mt5.symbol_select(name, True):
+            self._selected.add(name)
+            return True
+        return False
 
     def _timeframe(self, timeframe: str) -> int:
         attr = TIMEFRAMES.get(timeframe)
@@ -287,20 +323,22 @@ class MT5Provider(Provider):
         n_windows = math.ceil((now_ms - since_ms) / (CHUNK_BARS * tf_ms))
         step = math.ceil((now_ms - since_ms) / n_windows)
         bars: dict[int, list] = {}
+        closed_by = min(now_ms, self.milliseconds() - SETTLE_MS)
         start = since_ms
         server_start = utc_ms_to_server(start, self.server_time)
         while start < now_ms:
             end = min(start + step, now_ms)
             server_end = utc_ms_to_server(end, self.server_time)
-            rates = self.mt5.copy_rates_range(name, tf, server_start, server_end)
+            rates = self._rates(name, tf, server_start, server_end)
             if rates is None:
-                # Before the broker's history starts this is normal; after bars have arrived it
-                # would leave a permanent hole in the stored history, so it must not pass silently.
-                if bars:
-                    raise RuntimeError(f"copy_rates_range {name} {timeframe} failed mid-range: {self.mt5.last_error()}")
+                # Before the broker's history starts this is normal. After bars have arrived, or with
+                # the terminal unreachable, it would leave a hole in the stored history (or make an
+                # outage look like a closed market), so it must not pass silently.
+                if bars or self._ipc_error():
+                    raise RuntimeError(f"copy_rates_range {name} {timeframe} failed: {self.mt5.last_error()}")
                 log.debug("copy_rates_range %s %s: nothing before %s (%s)", name, timeframe, end, self.mt5.last_error())
             elif len(rates):
-                self._collect(rates, tf_ms, since_ms, now_ms, bars)
+                self._collect(rates, tf_ms, since_ms, closed_by, bars)
             start, server_start = end, server_end   # windows share their edge; duplicates collapse below
         if not bars:
             log.info("MT5 returned no closed %s bars for %s since %s", timeframe, name, since_ms)
@@ -348,7 +386,12 @@ class MT5Provider(Provider):
         if tick is None:
             return None
         now_s = time.time() if now_s is None else now_s
-        return round((int(tick.time) - now_s) / 3600 * 2) / 2
+        raw = (int(tick.time) - now_s) / 3600
+        offset = round(raw * 2) / 2
+        # a stale tick (weekend, quiet market) is hours or minutes off the half-hour grid: no reading
+        if abs(raw - offset) > 5 / 60 or not -12 <= offset <= 14:
+            return None
+        return offset
 
     def configured_offset_hours(self, now_ms: int | None = None) -> float:
         """Broker clock minus UTC that the configured `server_time` implies right now."""
